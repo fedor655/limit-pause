@@ -1,0 +1,4 @@
+# written by Claude Code next to a mod under development
+src/mod/.claude-plugin/types/
+# a copy needed only to test the mod from the source folder
+src/mod/hooks/policy.mjs

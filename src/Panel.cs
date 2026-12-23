@@ -1,0 +1,712 @@
+// The Limit Pause window: shows limits and spending, saves the pause settings.
+// It does not stop anything itself. Chats are held by the mod inside Claude Code, so the window can be closed.
+// The data comes from collect.mjs. To check the looks: --view data.json --shot picture.png [light|dark] [en|ru]
+// plus what to show: --tab period, --history weeks, --back weeks ago, --bar column number.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+[assembly: AssemblyTitle("Limit Pause")]
+[assembly: AssemblyProduct("Limit Pause")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+
+class LimitRow
+{
+    public string Key;
+    public FrameworkElement Root;
+    public TextBlock Title, Used, Reset, Split, OnText;
+    public ColumnDefinition Mine, Other, Free;
+    public Slider Limit;
+    public CheckBox On;
+    public double? Now;    // how much is used now
+    public double? Until;  // when the limit resets
+}
+
+class Panel
+{
+    const string Fable = "seven_day_fable";
+    static readonly string Home = AppDomain.CurrentDomain.BaseDirectory;
+    static readonly string ConfigPath = Path.Combine(Home, "config.json");
+
+    // English or Russian. The choice in config.json wins, otherwise Windows decides.
+    static bool isRussian = PickRussian();
+    static bool PickRussian()
+    {
+        try
+        {
+            var saved = Regex.Match(File.ReadAllText(ConfigPath, Encoding.UTF8), "\"lang\"\\s*:\\s*\"(\\w+)\"");
+            if (saved.Success) return saved.Groups[1].Value == "ru";
+        }
+        catch { }
+        return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" || CultureInfo.CurrentCulture.TwoLetterISOLanguageName == "ru";
+    }
+    static CultureInfo Culture { get { return CultureInfo.GetCultureInfo(isRussian ? "ru-RU" : "en-US"); } }
+    static string T(string english, string russian) { return isRussian ? russian : english; }
+
+    readonly Window window;
+    readonly List<LimitRow> rows = new List<LimitRow>();
+    readonly Dictionary<string, RadioButton> tabs = new Dictionary<string, RadioButton>();
+    readonly DispatcherTimer saveSoon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+    Dictionary<string, object> view;
+    bool isLoading = true, isBusy, hasConfig;
+    int shift;                  // how many weeks back the history shows
+    string picked, pickedName;  // the chosen column: "day:start" or "week:start"
+
+    TElement Find<TElement>(string name) where TElement : class { return (TElement)window.FindName(name); }
+
+    static object LoadXaml(string name)
+    {
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)) return XamlReader.Load(s);
+    }
+
+    Panel(string theme)
+    {
+        window = (Window)LoadXaml("panel.xaml");
+        window.Title = T("Limit Pause", "Пауза Claude");
+        ApplyTheme(theme);
+        ApplyTexts();
+        AddLimit("five_hour", T("5 hours", "5 часов"), new Thickness(0, 0, 0, 20));
+        AddLimit("seven_day", T("Week", "Неделя"), new Thickness(0, 0, 0, 20));
+        AddLimit(Fable, T("Week, Fable", "Неделя, Fable"), new Thickness(0));
+        AddLegend(Find<TextBlock>("Legend"), "Mine", T("this PC", "этот компьютер") + "    ");
+        AddLegend(Find<TextBlock>("Legend"), "Other", T("other devices", "другие устройства"));
+        tabs["five_hour"] = Find<RadioButton>("TabFive");
+        tabs["today"] = Find<RadioButton>("TabToday");
+        tabs["seven_day"] = Find<RadioButton>("TabWeek");
+        tabs["month"] = Find<RadioButton>("TabMonth");
+        foreach (var t in tabs.Values) t.Checked += delegate { picked = null; if (view != null) ShowHistory(); ShowPeriod(); };
+        foreach (string name in new[] { "TabDays", "TabWeeks" }) Find<RadioButton>(name).Checked += delegate { if (view != null) ShowHistory(); };
+        Find<Button>("Earlier").Click += delegate { shift++; ShowHistory(); };
+        Find<Button>("Later").Click += delegate { shift--; ShowHistory(); };
+        OnToggle(Find<CheckBox>("On"), delegate { });
+        saveSoon.Tick += delegate { saveSoon.Stop(); Save(); };
+        window.MaxHeight = SystemParameters.WorkArea.Height;
+        ShowState();
+    }
+
+    void ApplyTexts()
+    {
+        var texts = new[]
+        {
+            "S_Switch", T("Pause is on", "Пауза включена"),
+            "S_Limits", T("Account limits", "Лимиты аккаунта"),
+            "S_History", T("How the weekly limit was spent", "Как тратился недельный лимит"),
+            "S_ByDay", T("By day", "По дням"), "S_ByWeek", T("By week", "По неделям"),
+            "S_Earlier", T("One week earlier", "Неделей раньше"), "S_Later", T("One week later", "Неделей позже"),
+            "S_Five", T("5 hours", "5 часов"), "S_Today", T("Today", "Сегодня"), "S_Week", T("Week", "Неделя"), "S_Month", T("30 days", "30 дней"),
+            "S_Messages", T("messages from you", "твоих сообщений"), "S_Requests", T("requests to Claude", "запросов к Claude"),
+            "S_Tokens", T("tokens", "токенов"), "S_Prices", T("at API prices", "по ценам API")
+        };
+        for (int i = 0; i < texts.Length; i += 2) window.Resources[texts[i]] = texts[i + 1];
+    }
+
+    void AddLimit(string key, string title, Thickness margin)
+    {
+        var root = (Grid)LoadXaml("limit.xaml");
+        root.Margin = margin;
+        var r = new LimitRow
+        {
+            Key = key, Root = root,
+            Title = (TextBlock)root.FindName("Title"), Used = (TextBlock)root.FindName("Used"),
+            Reset = (TextBlock)root.FindName("Reset"), Split = (TextBlock)root.FindName("Split"), OnText = (TextBlock)root.FindName("OnText"),
+            Mine = (ColumnDefinition)root.FindName("MineColumn"), Other = (ColumnDefinition)root.FindName("OtherColumn"), Free = (ColumnDefinition)root.FindName("FreeColumn"),
+            Limit = (Slider)root.FindName("Limit"), On = (CheckBox)root.FindName("On")
+        };
+        r.Title.Text = title;
+        r.Used.Text = "…";
+        AutomationProperties.SetName(r.Limit, title + T(": pause threshold in percent", ": порог паузы в процентах"));
+        r.Limit.ValueChanged += delegate
+        {
+            if (r.Limit.Value < 1) { r.Limit.Value = 1; return; }
+            ShowThreshold(r);
+            if (!isLoading) { ShowState(); saveSoon.Stop(); saveSoon.Start(); }
+        };
+        OnToggle(r.On, delegate { ShowThreshold(r); });
+        rows.Add(r);
+        Find<StackPanel>("Limits").Children.Add(root);
+    }
+
+    // Checked and Unchecked rather than Click: that way the mouse, the keyboard and accessibility tools all work.
+    void OnToggle(CheckBox box, Action also)
+    {
+        RoutedEventHandler changed = delegate { also(); if (isLoading) return; ShowState(); Save(); };
+        box.Checked += changed;
+        box.Unchecked += changed;
+    }
+
+    static void ShowThreshold(LimitRow r)
+    {
+        bool on = r.On.IsChecked == true;
+        string percent = (int)r.Limit.Value + "%";
+        r.OnText.Text = !on ? T("Never pause", "Не ставить на паузу")
+            : r.Key == Fable ? T("Pause Fable chats at ", "Ставить чаты на Fable на паузу от ") + percent
+            : T("Pause at ", "Ставить на паузу от ") + percent;
+        r.Limit.Opacity = on ? 1 : 0.3;
+        r.Limit.IsEnabled = on;
+    }
+
+    // --- Looks ---
+
+    static bool IsSystemLight()
+    {
+        try
+        {
+            var v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
+            return !(v is int) || (int)v != 0;
+        }
+        catch { return true; }
+    }
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    void ApplyTheme(string theme)
+    {
+        bool light = theme == "light" || theme == null && IsSystemLight();
+        var colors = light
+            ? new[] { "Bg", "#F5F4F0", "Card", "#FFFFFF", "Ink", "#23211E", "Muted", "#6A665E", "Track", "#E6E3DB", "Mine", "#C65D3B", "Other", "#8F9BA8", "Good", "#2E7D5B", "Dot", "#FFFFFF", "Warm", "#FBE9C8", "Hover", "#F1EFE9", "Line", "#D8D4CA" }
+            : new[] { "Bg", "#1C1B1A", "Card", "#282624", "Ink", "#F1EEE8", "Muted", "#ACA79D", "Track", "#3D3A37", "Mine", "#E07B57", "Other", "#7F8C9A", "Good", "#3F9A72", "Dot", "#FFFFFF", "Warm", "#4A3A1C", "Hover", "#322F2D", "Line", "#4A4642" };
+        for (int i = 0; i < colors.Length; i += 2)
+        {
+            var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i + 1]));
+            b.Freeze();
+            window.Resources[colors[i]] = b;
+        }
+        window.SourceInitialized += delegate
+        {
+            int dark = light ? 0 : 1;
+            try { DwmSetWindowAttribute(new WindowInteropHelper(window).Handle, 20, ref dark, 4); } catch { }
+        };
+    }
+
+    // --- Data ---
+
+    static Dictionary<string, object> Obj(object o) { return o as Dictionary<string, object> ?? new Dictionary<string, object>(); }
+    static ArrayList List(object o) { return o as ArrayList ?? new ArrayList(); }
+    static object Get(Dictionary<string, object> d, string key) { object v; return d.TryGetValue(key, out v) ? v : null; }
+    static bool Is(Dictionary<string, object> d, string key) { return Get(d, key) as bool? == true; }
+    static double? Num(object o) { return o == null || o is string || o is bool ? (double?)null : Convert.ToDouble(o, CultureInfo.InvariantCulture); }
+    static double NumOr(object o, double other) { return Num(o) ?? other; }
+    static DateTime Local(double ms) { return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(ms).ToLocalTime(); }
+
+    static string Time(DateTime d) { return d.ToString("HH:mm", Culture); }
+
+    // "at 18:00", "tomorrow at 00:20" or "Mon, Dec 28 at 18:00"
+    static string When(double ms)
+    {
+        var d = Local(ms);
+        string at = T("at ", "в ") + Time(d);
+        if (d.Date == DateTime.Now.Date) return at;
+        if (d.Date == DateTime.Now.Date.AddDays(1)) return T("tomorrow ", "завтра ") + at;
+        return isRussian ? d.ToString("dd.MM", Culture) + " (" + d.ToString("ddd", Culture).ToLower(Culture) + ") " + at : d.ToString("ddd, MMM d", Culture) + " " + at;
+    }
+
+    // The same moment after "until" or "as of", where English needs no "at" for today.
+    static string Moment(double ms) { return !isRussian && Local(ms).Date == DateTime.Now.Date ? Time(Local(ms)) : When(ms); }
+
+    static string Dates(double from, double to)
+    {
+        DateTime a = Local(from), b = Local(to);
+        if (isRussian) return a.Month == b.Month ? a.Day + "–" + b.ToString("d MMMM", Culture) : a.ToString("d MMMM", Culture) + " – " + b.ToString("d MMMM", Culture);
+        return a.ToString("MMM d", Culture) + (a.Month == b.Month ? "–" + b.Day : " – " + b.ToString("MMM d", Culture));
+    }
+
+    static string Count(double n)
+    {
+        if (n >= 1e9) return (n / 1e9).ToString("0.0", Culture) + T("B", " млрд");
+        if (n >= 1e6) return (n / 1e6).ToString(n >= 1e8 ? "0" : "0.0", Culture) + T("M", " млн");
+        if (n >= 1e4) return (n / 1e3).ToString("0", Culture) + T("K", " тыс.");
+        return n.ToString("#,0", Culture);
+    }
+
+    static string Money(double n) { return "$" + n.ToString(n < 100 ? "0.00" : "#,0", Culture); }
+    static string Percent(double n) { return n.ToString("0.#", Culture) + "%"; }
+    static string Whole(double n) { return Math.Round(n).ToString(Culture) + "%"; }
+    static string About(double n) { return "≈ " + Whole(n); }
+
+    // Picks the word form: 1 чат, 2 чата, 5 чатов; 1 chat, 2 chats.
+    static string Form(int n, string one, string few, string many)
+    {
+        if (!isRussian) return n == 1 ? one : many;
+        int a = n % 10, b = n % 100;
+        return a == 1 && b != 11 ? one : a >= 2 && a <= 4 && (b < 12 || b > 14) ? few : many;
+    }
+
+    static string Title(object o) { return o == null ? T("Untitled chat", "Чат без названия") : Convert.ToString(o); }
+
+    void Apply(Dictionary<string, object> next)
+    {
+        view = next;
+        if (!hasConfig)
+        {
+            isLoading = true;
+            var config = Obj(Get(view, "config"));
+            Find<CheckBox>("On").IsChecked = Is(config, "on");
+            foreach (var r in rows)
+            {
+                var c = Obj(Get(config, r.Key));
+                r.On.IsChecked = Is(c, "on");
+                r.Limit.Value = NumOr(Get(c, "limit"), 80);
+                ShowThreshold(r);
+            }
+            isLoading = false;
+            hasConfig = true;
+        }
+        var limits = Obj(Get(view, "limits"));
+        double newest = 0;
+        foreach (var r in rows)
+        {
+            var l = Obj(Get(limits, r.Key));
+            double? used = Num(Get(l, "used")), local = Num(Get(l, "local")), reset = Num(Get(l, "resetsAt"));
+            newest = Math.Max(newest, NumOr(Get(l, "time"), 0));
+            bool known = Is(l, "known") && used.HasValue;
+            r.Root.Visibility = Is(l, "isAbsent") ? Visibility.Collapsed : Visibility.Visible;
+            r.Now = known ? used : null;
+            r.Until = reset;
+            r.Used.Text = known ? Percent(used.Value) : T("no data", "нет данных");
+            r.Used.FontSize = known ? 22 : 14;
+            r.Reset.Text = !known ? "" : reset.HasValue ? T("resets ", "сброс ") + When(reset.Value) : T("limit was reset", "лимит сброшен");
+            double total = known ? Math.Min(100, used.Value) : 0, mine = Math.Min(total, local ?? 0);
+            r.Mine.Width = new GridLength(mine, GridUnitType.Star);
+            r.Other.Width = new GridLength(total - mine, GridUnitType.Star);
+            r.Free.Width = new GridLength(100 - total, GridUnitType.Star);
+            r.Split.Inlines.Clear();
+            if (known && local.HasValue && total > 0)
+            {
+                AddLegend(r.Split, "Mine", About(mine) + "   ");
+                AddLegend(r.Split, "Other", About(Math.Round(total) - Math.Round(mine)));
+                r.Split.ToolTip = T("An estimate. Anthropic only reports the total for the account, so the split is worked out from the logs on this PC.\nIt is usually within a quarter of the true value, for Fable less so. \"Other devices\" also covers your phone and claude.ai.",
+                    "Оценка. Anthropic показывает только общий процент аккаунта, поэтому доля считается по местным журналам.\nОшибка обычно не больше четверти, у Fable больше. «Другие устройства» — это и телефон, и claude.ai в браузере.");
+            }
+        }
+        ShowState();
+        ShowWaiting();
+        ShowHistory();
+        ShowPeriod();
+        Find<TextBlock>("Foot").Text = newest > 0
+            ? T("Percentages are as of " + Moment(newest) + ". Every reply in any chat updates them. You can close this window, the pause works without it.",
+                "Проценты получены " + When(newest) + " и обновляются с каждым ответом любого чата. Окно можно закрыть, пауза работает и без него.")
+            : T("No percentages yet. They arrive with the first reply in a chat opened after the installation.",
+                "Процентов пока нет: они придут с первым ответом чата, открытого после установки.");
+    }
+
+    static void AddLegend(TextBlock to, string brush, string text)
+    {
+        var mark = new Run("■ ");
+        mark.SetResourceReference(TextElement.ForegroundProperty, brush);
+        to.Inlines.Add(mark);
+        to.Inlines.Add(new Run(text));
+    }
+
+    void ShowState()
+    {
+        bool on = Find<CheckBox>("On").IsChecked == true;
+        int active = rows.FindAll(r => r.On.IsChecked == true).Count;
+        var full = rows.FindAll(r => r.On.IsChecked == true && r.Now.HasValue && r.Now.Value >= r.Limit.Value && r.Until.HasValue);
+        double until = 0;
+        foreach (var r in full) until = Math.Max(until, r.Until.Value);
+        bool isOnlyFable = full.Count == 1 && full[0].Key == Fable;
+        Find<TextBlock>("State").Text = on && active > 0 ? T("Pause is on", "Пауза включена") : T("Pause is off", "Пауза выключена");
+        Find<TextBlock>("StateNote").Text = !on ? T("Chats are never paused. You can still set the thresholds in advance.", "Чаты не останавливаются. Пороги можно выбрать заранее.")
+            : active == 0 ? T("No limit is being watched, so chats are never paused.", "Все лимиты сняты с контроля, поэтому чаты не останавливаются.")
+            : isOnlyFable ? T("The Fable threshold is reached: Fable chats wait until " + Moment(until) + ", other chats keep working.", "Порог Fable уже достигнут: чаты на Fable стоят до сброса " + When(until) + ", остальные работают.")
+            : full.Count > 0 ? T("The threshold is reached: chats wait until " + Moment(until) + ". Raise the threshold to continue sooner.", "Порог уже достигнут: чаты стоят до сброса " + When(until) + ". Чтобы продолжить раньше, подними порог.")
+            : T("Any chat stops at the threshold you set and resumes by itself after the reset.", "Любой чат остановится на выбранном пороге и сам продолжит после сброса лимита.");
+    }
+
+    void ShowWaiting()
+    {
+        var list = List(Get(view, "waiting"));
+        var box = Find<StackPanel>("Waiting");
+        box.Children.Clear();
+        Find<Border>("WaitingCard").Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (list.Count == 0) return;
+        int n = list.Count;
+        box.Children.Add(new TextBlock { Text = T(n + Form(n, " chat is waiting", "", " chats are waiting"), Form(n, "Сейчас ждёт ", "Сейчас ждут ", "Сейчас ждут ") + n + Form(n, " чат", " чата", " чатов")), FontSize = 16, FontWeight = FontWeights.SemiBold });
+        foreach (object item in list)
+        {
+            var w = Obj(item);
+            var t = new TextBlock { Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
+            t.Inlines.Add(new Run(Title(Get(w, "title"))) { FontWeight = FontWeights.SemiBold });
+            t.Inlines.Add(new Run(": " + Get(w, "text")));
+            box.Children.Add(t);
+        }
+    }
+
+    // --- History ---
+
+    void ShowHistory()
+    {
+        var weeks = List(Get(view, "weeks"));
+        bool byWeeks = Find<RadioButton>("TabWeeks").IsChecked == true;
+        var box = Find<Grid>("Bars");
+        box.Children.Clear();
+        box.ColumnDefinitions.Clear();
+        var arrows = byWeeks || weeks.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        Find<Button>("Earlier").Visibility = arrows;
+        Find<Button>("Later").Visibility = arrows;
+        var weekName = Find<TextBlock>("WeekName");
+        weekName.MinWidth = arrows == Visibility.Visible ? 150 : 0;
+        weekName.Margin = new Thickness(arrows == Visibility.Visible ? 0 : 10, 0, 0, 0);
+        weekName.Text = weeks.Count == 0 ? "" : T(Form(weeks.Count, "last week", "", "last " + weeks.Count + " weeks"), "последние " + weeks.Count + Form(weeks.Count, " неделя", " недели", " недель"));
+        var split = Find<TextBlock>("WeekSplit");
+        split.Inlines.Clear();
+        var note = new List<string>();
+        if (weeks.Count == 0) note.Add(T("The history appears after a few readings.", "История появится, когда накопится несколько замеров."));
+        else if (byWeeks)
+        {
+            double max = 10;
+            foreach (object o in weeks) max = Math.Max(max, NumOr(Get(Obj(o), "total"), 0));
+            foreach (object o in weeks)
+            {
+                var w = Obj(o);
+                double from = NumOr(Get(w, "from"), 0), to = NumOr(Get(w, "to"), 0);
+                string start = Local(from).ToString(T("MMM d", "d.MM"), Culture), end = Local(to).ToString(T(Local(from).Month == Local(to).Month ? "%d" : "MMM d", "d.MM"), Culture);
+                AddBar(box, weeks.Count > 6 ? start : start + "–" + end, Dates(from, to), "week:" + from, w, max, false);
+                if (NumOr(Get(w, "total"), 0) > 100.5 && note.Count == 0) note.Add(T("Above 100% means that the limit was reset in the middle of the week.", "Больше 100% бывает, если лимит обнулился посреди недели."));
+            }
+        }
+        else
+        {
+            shift = Math.Max(0, Math.Min(shift, weeks.Count - 1));
+            var w = Obj(weeks[weeks.Count - 1 - shift]);
+            double total = NumOr(Get(w, "total"), 0), mine = NumOr(Get(w, "local"), 0), max = 10;
+            weekName.Text = Dates(NumOr(Get(w, "from"), 0), NumOr(Get(w, "to"), 0));
+            Find<Button>("Earlier").IsEnabled = shift < weeks.Count - 1;
+            Find<Button>("Later").IsEnabled = shift > 0;
+            split.Inlines.Add(new Run(T(Whole(total) + " total", "всего " + Whole(total)) + "   "));
+            AddLegend(split, "Mine", About(mine) + "   ");
+            AddLegend(split, "Other", About(Math.Round(total) - Math.Round(mine)));
+
+            var days = List(Get(w, "days"));
+            bool isRough = false;
+            foreach (object o in days) max = Math.Max(max, NumOr(Get(Obj(o), "local"), 0) + NumOr(Get(Obj(o), "others"), 0));
+            foreach (object o in days)
+            {
+                var d = Obj(o);
+                double from = NumOr(Get(d, "from"), 0);
+                DateTime a = Local(from), b = Local(NumOr(Get(d, "to"), 0));
+                isRough |= Is(d, "isRough");
+                // The day of the reset is shared by two weeks, so say which part of it this is.
+                string part = a.TimeOfDay != TimeSpan.Zero ? T(", after ", " после ") + Time(a) : b.TimeOfDay != TimeSpan.Zero ? T(", before ", " до ") + Time(b) : "";
+                string name = isRussian ? a.ToString("d MMMM (ddd)", Culture).ToLower(Culture) : a.ToString("ddd, MMM d", Culture);
+                string label = isRussian ? a.ToString("ddd d", Culture).ToLower(Culture) : a.ToString("ddd d", Culture);
+                AddBar(box, label, name + part, "day:" + from, d, max, Is(d, "isFuture"));
+            }
+            var resets = List(Get(w, "resets"));
+            if (resets.Count > 0) note.Add(T("The limit was reset early, " + When(NumOr(resets[0], 0)) + ", so the week can add up to more than 100%.", "Лимит обнулился раньше срока " + When(NumOr(resets[0], 0)) + ", поэтому сумма за неделю может быть больше 100%."));
+            double? lastAt = Num(Get(w, "lastAt"));
+            if (lastAt.HasValue) note.Add(T("There were no readings after " + Moment(lastAt.Value) + ", other devices may have spent more.", "После " + When(lastAt.Value) + " замеров не было, другие устройства могли потратить больше."));
+            if (isRough) note.Add(T("Pale: hardly any readings, so what other devices spent is spread evenly over those days.", "Бледным: замеров почти не было, расход других устройств разложен по дням поровну."));
+        }
+        if (weeks.Count > 0 && note.Count < 2) note.Add(T("Click a bar to see the details on the right.", "Нажми на столбик, чтобы увидеть подробности справа."));
+        Find<TextBlock>("HistoryNote").Text = string.Join(" ", note.ToArray());
+    }
+
+    void AddBar(Grid box, string label, string name, string key, Dictionary<string, object> d, double max, bool isFuture)
+    {
+        const double Tall = 100;
+        double mine = NumOr(Get(d, "local"), 0);
+        double others = d.ContainsKey("others") ? NumOr(Get(d, "others"), 0) : NumOr(Get(d, "total"), 0) - mine;
+        var column = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+        if (!isFuture)
+        {
+            column.Children.Add(new TextBlock { Text = Whole(mine + others), TextAlignment = TextAlignment.Center, FontSize = 13, Margin = new Thickness(0, 0, 0, 4) });
+            var theirs = Part("Other", others / max * Tall, new CornerRadius(3, 3, 0, 0));
+            if (Is(d, "isRough")) theirs.Opacity = 0.5;
+            column.Children.Add(theirs);
+            column.Children.Add(Part("Mine", mine / max * Tall, new CornerRadius(0)));
+        }
+        column.Children.Add(Part("Line", 2, new CornerRadius(0)));
+        var text = Note(label);
+        text.TextWrapping = TextWrapping.NoWrap;
+        text.TextAlignment = TextAlignment.Center;
+        text.FontSize = 13;
+        text.Margin = new Thickness(0, 5, 0, 0);
+        if (key == picked) text.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+        column.Children.Add(text);
+
+        var button = new Button { Content = column, Style = (Style)window.Resources["Flat"], Padding = new Thickness(0, 6, 0, 6), IsHitTestVisible = !isFuture, Focusable = !isFuture };
+        string about = name + ": " + T("this PC ", "этот компьютер ") + About(mine) + ", " + T("other devices ", "другие устройства ") + About(others);
+        if (!isFuture) button.ToolTip = about;
+        AutomationProperties.SetName(button, isFuture ? name : about);
+        if (key == picked) button.SetResourceReference(Control.BackgroundProperty, "Track");
+        button.Click += delegate { Pick(key, name); };
+        Grid.SetColumn(button, box.ColumnDefinitions.Count);
+        box.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        box.Children.Add(button);
+    }
+
+    static Border Part(string brush, double height, CornerRadius corner)
+    {
+        var b = new Border { Height = Math.Max(0, height), Margin = new Thickness(8, 0, 8, 0), CornerRadius = corner };
+        b.SetResourceReference(Border.BackgroundProperty, brush);
+        return b;
+    }
+
+    // A column was chosen: the right side shows what this PC spent in that day or week.
+    void Pick(string key, string name)
+    {
+        picked = key;
+        pickedName = name;
+        foreach (var t in tabs.Values) t.IsChecked = false;
+        var weeks = List(Get(view, "weeks"));
+        for (int i = 0; i < weeks.Count; i++) if (key == "week:" + NumOr(Get(Obj(weeks[i]), "from"), 0)) shift = weeks.Count - 1 - i;
+        ShowHistory();
+        ShowPeriod();
+    }
+
+    Dictionary<string, object> PickedStats()
+    {
+        foreach (object o in List(Get(view, "weeks")))
+        {
+            var w = Obj(o);
+            if (picked == "week:" + NumOr(Get(w, "from"), 0)) return Obj(Get(w, "stats"));
+            foreach (object x in List(Get(w, "days"))) if (picked == "day:" + NumOr(Get(Obj(x), "from"), 0)) return Obj(Get(Obj(x), "stats"));
+        }
+        return new Dictionary<string, object>();
+    }
+
+    // --- What this PC spent ---
+
+    void ShowPeriod()
+    {
+        Find<TextBlock>("LocalTitle").Text = T("This PC", "С этого компьютера") + (picked != null ? ", " + pickedName : "");
+        if (view == null) return;
+        string key = "five_hour";
+        foreach (var t in tabs) if (t.Value.IsChecked == true) key = t.Key;
+        var p = picked != null ? PickedStats() : Obj(Get(Obj(Get(view, "periods")), key));
+        bool ready = Is(view, "isFresh") || NumOr(Get(p, "requests"), 0) > 0;
+        double output = NumOr(Get(p, "out"), 0);
+        double all = output + NumOr(Get(p, "in"), 0) + NumOr(Get(p, "read"), 0) + NumOr(Get(p, "write"), 0);
+        Find<TextBlock>("Messages").Text = ready ? Count(NumOr(Get(p, "messages"), 0)) : "…";
+        Find<TextBlock>("Requests").Text = ready ? Count(NumOr(Get(p, "requests"), 0)) : "…";
+        Find<TextBlock>("Tokens").Text = ready ? Count(all) : "…";
+        Find<TextBlock>("TokensNote").Text = ready && all > 0 ? T("tokens, " + Count(output) + " in replies", "токенов, ответы: " + Count(output)) : T("tokens", "токенов");
+        Find<TextBlock>("Cost").Text = ready ? Money(NumOr(Get(p, "cost"), 0)) : "…";
+        Find<TextBlock>("Cost").ToolTip = T("What this would cost at API prices. Your subscription is not charged for it.", "Столько это стоило бы по ценам API. С подписки эти деньги не списываются.");
+        var box = Find<StackPanel>("Chats");
+        box.Children.Clear();
+        var chats = List(Get(p, "chats"));
+        if (!ready) { box.Children.Add(Note(T("Counting. The first time takes up to a minute.", "Считаю расход. В первый раз это занимает до минуты."))); return; }
+        if (chats.Count == 0) { box.Children.Add(Note(T("No requests from this PC in this period.", "За это время запросов с этого компьютера не было."))); return; }
+        double max = 0;
+        foreach (object c in chats) max = Math.Max(max, NumOr(Get(Obj(c), "cost"), 0));
+        foreach (object c in chats) box.Children.Add(ChatRow(Obj(c), max));
+    }
+
+    static TextBlock Note(string text)
+    {
+        var t = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap };
+        t.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+        return t;
+    }
+
+    static FrameworkElement ChatRow(Dictionary<string, object> c, double max)
+    {
+        double value = NumOr(Get(c, "cost"), 0);
+        int n = (int)NumOr(Get(c, "requests"), 0);
+        var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(112) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+        var title = new TextBlock { Text = Title(Get(c, "title")), TextTrimming = TextTrimming.CharacterEllipsis };
+        title.ToolTip = title.Text;
+        var requests = Note(n + T(Form(n, " request", "", " requests"), Form(n, " запрос", " запроса", " запросов")));
+        requests.TextAlignment = TextAlignment.Right;
+        var price = new TextBlock { Text = Money(value), TextAlignment = TextAlignment.Right };
+        var bar = new Grid { Height = 3, Margin = new Thickness(0, 24, 0, 0), VerticalAlignment = VerticalAlignment.Top };
+        double part = max > 0 ? value / max : 0;
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(part, GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1 - part, GridUnitType.Star) });
+        var fill = new Border { CornerRadius = new CornerRadius(1.5) };
+        fill.SetResourceReference(Border.BackgroundProperty, "Mine");
+        bar.Children.Add(fill);
+        Grid.SetColumn(requests, 1);
+        Grid.SetColumn(price, 2);
+        Grid.SetColumnSpan(bar, 3);
+        row.Children.Add(title); row.Children.Add(requests); row.Children.Add(price); row.Children.Add(bar);
+        return row;
+    }
+
+    // --- Settings and reading the data ---
+
+    void Save()
+    {
+        if (!hasConfig) return;
+        var config = new Dictionary<string, object>();
+        config["on"] = Find<CheckBox>("On").IsChecked == true;
+        config["lang"] = T("en", "ru"); // the mod uses it for the texts in chats
+        foreach (var r in rows) config[r.Key] = new Dictionary<string, object> { { "on", r.On.IsChecked == true }, { "limit", (int)r.Limit.Value } };
+        try
+        {
+            string temp = ConfigPath + "." + Process.GetCurrentProcess().Id + ".tmp";
+            File.WriteAllText(temp, new JavaScriptSerializer().Serialize(config), new UTF8Encoding(false));
+            if (File.Exists(ConfigPath)) File.Replace(temp, ConfigPath, null); else File.Move(temp, ConfigPath);
+        }
+        catch (Exception e) { Find<TextBlock>("Foot").Text = T("Could not save the settings: ", "Не удалось сохранить настройки: ") + e.Message; }
+    }
+
+    static string Node()
+    {
+        try
+        {
+            string saved = File.ReadAllText(Path.Combine(Home, "node.txt"), Encoding.UTF8).Trim();
+            if (File.Exists(saved)) return saved;
+        }
+        catch { }
+        return "node.exe";
+    }
+
+    void Refresh(bool isFirst)
+    {
+        if (isBusy) return;
+        isBusy = true;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            string problem = null;
+            try
+            {
+                var start = new ProcessStartInfo(Node(), "\"" + Path.Combine(Home, "collect.mjs") + "\"" + (isFirst ? "" : " --fresh"))
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Home
+                };
+                using (var p = Process.Start(start))
+                {
+                    var errors = new StringBuilder();
+                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) errors.AppendLine(e.Data); };
+                    p.BeginErrorReadLine();
+                    string line;
+                    while ((line = p.StandardOutput.ReadLine()) != null)
+                    {
+                        var data = Parse(line);
+                        window.Dispatcher.BeginInvoke((Action)delegate { Apply(data); });
+                    }
+                    p.WaitForExit();
+                    if (p.ExitCode != 0) problem = errors.Length > 0 ? errors.ToString().Trim() : "exit code " + p.ExitCode;
+                }
+            }
+            catch (Exception e) { problem = e.Message; }
+            window.Dispatcher.BeginInvoke((Action)delegate
+            {
+                isBusy = false;
+                if (problem != null) Find<TextBlock>("Foot").Text = T("Could not read the data: ", "Не удалось прочитать данные: ") + problem.Substring(0, Math.Min(300, problem.Length));
+            });
+        });
+    }
+
+    static Dictionary<string, object> Parse(string json)
+    {
+        return (Dictionary<string, object>)Walk(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(json));
+    }
+
+    // DeserializeObject returns arrays as object[], this turns them all into ArrayList.
+    static object Walk(object o)
+    {
+        var d = o as Dictionary<string, object>;
+        if (d != null)
+        {
+            foreach (string k in new List<string>(d.Keys)) d[k] = Walk(d[k]);
+            return d;
+        }
+        var a = o as object[];
+        if (a == null) return o;
+        var list = new ArrayList();
+        foreach (object x in a) list.Add(Walk(x));
+        return list;
+    }
+
+    void Shot(string file)
+    {
+        window.UpdateLayout();
+        var page = Find<StackPanel>("Page");
+        double w = page.ActualWidth + 48, h = page.ActualHeight + 36, scale = 1.5;
+        var image = new RenderTargetBitmap((int)(w * scale), (int)(h * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
+        var v = new DrawingVisual();
+        using (var dc = v.RenderOpen())
+        {
+            dc.DrawRectangle((Brush)window.Resources["Bg"], null, new Rect(0, 0, w, h));
+            dc.DrawRectangle(new VisualBrush(page) { Stretch = Stretch.None }, null, new Rect(24, 20, page.ActualWidth, page.ActualHeight));
+        }
+        image.Render(v);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(image));
+        using (var s = File.Create(file)) png.Save(s);
+    }
+
+    static void TakeShot(Application app, Dictionary<string, string> options, string theme)
+    {
+        var panel = new Panel(theme);
+        var data = Parse(File.ReadAllText(options["--view"], Encoding.UTF8));
+        panel.window.ShowInTaskbar = false;
+        panel.window.WindowStartupLocation = WindowStartupLocation.Manual;
+        panel.window.Left = -4000;
+        panel.window.Loaded += delegate
+        {
+            if (options.ContainsKey("--tab")) panel.tabs[options["--tab"]].IsChecked = true;
+            if (options.ContainsKey("--back")) panel.shift = int.Parse(options["--back"]);
+            panel.Apply(data);
+            if (options.ContainsKey("--history")) panel.Find<RadioButton>("TabWeeks").IsChecked = true;
+            if (options.ContainsKey("--bar")) ((Button)panel.Find<Grid>("Bars").Children[int.Parse(options["--bar"])]).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            panel.window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, (Action)delegate { panel.Shot(options["--shot"]); app.Shutdown(); });
+        };
+        app.Run(panel.window);
+    }
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        var options = new Dictionary<string, string>();
+        string theme = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i].StartsWith("--") && i + 1 < args.Length) options[args[i]] = args[++i];
+            else if (args[i] == "light" || args[i] == "dark") theme = args[i];
+            else if (args[i] == "en" || args[i] == "ru") isRussian = args[i] == "ru";
+        }
+        var app = new Application();
+        if (options.ContainsKey("--view")) { TakeShot(app, options, theme); return; }
+
+        bool isOnly;
+        using (var once = new Mutex(true, "LimitPausePanel", out isOnly))
+        using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "LimitPausePanelShow"))
+        {
+            if (!isOnly) { show.Set(); return; } // bring the window that is already open to the front
+            var panel = new Panel(theme);
+            new Thread(delegate()
+            {
+                while (show.WaitOne()) panel.window.Dispatcher.BeginInvoke((Action)delegate
+                {
+                    if (panel.window.WindowState == WindowState.Minimized) panel.window.WindowState = WindowState.Normal;
+                    panel.window.Activate();
+                });
+            }) { IsBackground = true }.Start();
+            panel.window.Loaded += delegate { panel.Refresh(true); };
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+            timer.Tick += delegate { if (panel.window.WindowState != WindowState.Minimized) panel.Refresh(false); };
+            timer.Start();
+            app.Run(panel.window);
+        }
+    }
+}

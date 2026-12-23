@@ -1,0 +1,70 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Grid.Resources>
+    <Style x:Key="Step" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Mark" TargetType="Thumb">
+      <Setter Property="Cursor" Value="SizeWE"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Thumb">
+        <Grid Width="14" Height="28" Background="Transparent">
+          <Border Width="6" CornerRadius="3" Background="{DynamicResource Ink}"/>
+        </Grid>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Tick" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+        <StackPanel Orientation="Horizontal" Background="Transparent">
+          <Border x:Name="Box" Width="18" Height="18" CornerRadius="4" BorderThickness="1.5" BorderBrush="{DynamicResource Muted}" Background="Transparent" VerticalAlignment="Center">
+            <Path x:Name="Check" Data="M 3.5,7.5 L 6.5,10.5 L 11.5,4.5" StrokeThickness="2" Stroke="{DynamicResource Card}" Visibility="Hidden" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Border>
+          <ContentPresenter Margin="9,0,0,0" VerticalAlignment="Center"/>
+        </StackPanel>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Ink}"/>
+            <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Ink}"/>
+            <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+          </Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Mine}"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+  </Grid.Resources>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="34"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+
+  <DockPanel Grid.Row="0">
+    <TextBlock x:Name="Used" DockPanel.Dock="Right" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Bottom"/>
+    <TextBlock x:Name="Title" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Bottom" Margin="0,0,0,2"/>
+    <TextBlock x:Name="Reset" FontSize="13" Foreground="{DynamicResource Muted}" Margin="12,0,0,3" VerticalAlignment="Bottom"/>
+  </DockPanel>
+
+  <Border Grid.Row="1" Height="12" CornerRadius="3" Margin="7,0" Background="{DynamicResource Track}">
+    <Grid>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition x:Name="MineColumn" Width="0*"/><ColumnDefinition x:Name="OtherColumn" Width="0*"/><ColumnDefinition x:Name="FreeColumn" Width="100*"/>
+      </Grid.ColumnDefinitions>
+      <Border Grid.Column="0" CornerRadius="3" Background="{DynamicResource Mine}"/>
+      <Border Grid.Column="1" CornerRadius="3" Background="{DynamicResource Other}"/>
+    </Grid>
+  </Border>
+  <Slider Grid.Row="1" x:Name="Limit" Minimum="0" Maximum="100" SmallChange="1" LargeChange="5" TickFrequency="1" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" VerticalAlignment="Center" Background="Transparent">
+    <Slider.Template><ControlTemplate TargetType="Slider">
+      <Grid Background="Transparent" Height="34">
+        <Track x:Name="PART_Track">
+          <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource Step}" Command="Slider.DecreaseLarge"/></Track.DecreaseRepeatButton>
+          <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource Step}" Command="Slider.IncreaseLarge"/></Track.IncreaseRepeatButton>
+          <Track.Thumb><Thumb Style="{StaticResource Mark}"/></Track.Thumb>
+        </Track>
+      </Grid>
+    </ControlTemplate></Slider.Template>
+  </Slider>
+
+  <DockPanel Grid.Row="2" Margin="0,2,0,0">
+    <TextBlock x:Name="Split" DockPanel.Dock="Right" FontSize="13" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/>
+    <CheckBox x:Name="On" Style="{StaticResource Tick}" HorizontalAlignment="Left"><TextBlock x:Name="OnText"/></CheckBox>
+  </DockPanel>
+</Grid>

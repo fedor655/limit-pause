@@ -1,0 +1,156 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Limit Pause" Width="1060" MinWidth="960" SizeToContent="Height" MinHeight="420"
+        WindowStartupLocation="CenterScreen" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        FontFamily="Segoe UI" FontSize="14"
+        Background="{DynamicResource Bg}" Foreground="{DynamicResource Ink}">
+  <Window.Resources>
+    <Style x:Key="Focus"><Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+      <Rectangle Margin="-4" RadiusX="6" RadiusY="6" StrokeThickness="2" Stroke="{DynamicResource Ink}"/>
+    </ControlTemplate></Setter.Value></Setter></Style>
+
+    <Style x:Key="Switch" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+        <Border x:Name="Track" Width="56" Height="30" CornerRadius="15" Background="{DynamicResource Track}">
+          <Ellipse x:Name="Dot" Width="22" Height="22" Margin="4,0" HorizontalAlignment="Left" Fill="{DynamicResource Dot}"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="Track" Property="Background" Value="{DynamicResource Good}"/>
+            <Setter TargetName="Dot" Property="HorizontalAlignment" Value="Right"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Tab" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="Box" CornerRadius="6" Padding="12,5" Background="Transparent">
+          <ContentPresenter TextElement.Foreground="{TemplateBinding Foreground}"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/></Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Track}"/>
+            <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Flat" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="VerticalContentAlignment" Value="Bottom"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="Box" CornerRadius="6" Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}">
+          <ContentPresenter VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.25"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Arrow" TargetType="Button" BasedOn="{StaticResource Flat}">
+      <Setter Property="FontSize" Value="18"/>
+      <Setter Property="Padding" Value="10,0,10,3"/>
+    </Style>
+
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource Card}"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="22,18"/>
+      <Setter Property="Margin" Value="0,0,0,14"/>
+    </Style>
+    <Style x:Key="Big" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="26"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="Small" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+  </Window.Resources>
+
+  <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
+    <StackPanel x:Name="Page" Margin="24,20,24,16" Background="{DynamicResource Bg}">
+      <DockPanel Margin="0,0,0,18" LastChildFill="True">
+        <CheckBox x:Name="On" DockPanel.Dock="Right" Style="{StaticResource Switch}" VerticalAlignment="Center" AutomationProperties.Name="{DynamicResource S_Switch}"/>
+        <StackPanel>
+          <TextBlock x:Name="State" FontSize="22" FontWeight="SemiBold"/>
+          <TextBlock x:Name="StateNote" Style="{StaticResource Small}" Margin="0,3,20,0"/>
+        </StackPanel>
+      </DockPanel>
+
+      <Border x:Name="WaitingCard" Style="{StaticResource Card}" Background="{DynamicResource Warm}" Visibility="Collapsed">
+        <StackPanel x:Name="Waiting"/>
+      </Border>
+
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.12*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,16">
+                <TextBlock x:Name="Legend" DockPanel.Dock="Right" Style="{StaticResource Small}" VerticalAlignment="Center"/>
+                <TextBlock Text="{DynamicResource S_Limits}" FontSize="16" FontWeight="SemiBold"/>
+              </DockPanel>
+              <StackPanel x:Name="Limits"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,8">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                  <RadioButton x:Name="TabDays" GroupName="History" Style="{StaticResource Tab}" Content="{DynamicResource S_ByDay}" IsChecked="True"/>
+                  <RadioButton x:Name="TabWeeks" GroupName="History" Style="{StaticResource Tab}" Content="{DynamicResource S_ByWeek}"/>
+                </StackPanel>
+                <TextBlock Text="{DynamicResource S_History}" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              </DockPanel>
+              <DockPanel x:Name="WeekBar" Margin="-10,0,0,10" MinHeight="28">
+                <Button x:Name="Earlier" Style="{StaticResource Arrow}" Content="‹" AutomationProperties.Name="{DynamicResource S_Earlier}"/>
+                <TextBlock x:Name="WeekName" MinWidth="150" TextAlignment="Center" VerticalAlignment="Center"/>
+                <Button x:Name="Later" Style="{StaticResource Arrow}" Content="›" AutomationProperties.Name="{DynamicResource S_Later}"/>
+                <TextBlock x:Name="WeekSplit" Style="{StaticResource Small}" TextAlignment="Right" VerticalAlignment="Center"/>
+              </DockPanel>
+              <Grid x:Name="Bars"/>
+              <TextBlock x:Name="HistoryNote" Style="{StaticResource Small}" Margin="0,10,0,0" MinHeight="53"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+        <Border Grid.Column="2" Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock x:Name="LocalTitle" FontSize="16" FontWeight="SemiBold" Margin="0,4,0,10"/>
+            <StackPanel Orientation="Horizontal" Margin="-12,0,0,14">
+              <RadioButton x:Name="TabFive" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Five}" IsChecked="True"/>
+              <RadioButton x:Name="TabToday" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Today}"/>
+              <RadioButton x:Name="TabWeek" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Week}"/>
+              <RadioButton x:Name="TabMonth" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Month}"/>
+            </StackPanel>
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+              <StackPanel><TextBlock x:Name="Messages" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Messages}"/></StackPanel>
+              <StackPanel Grid.Column="1"><TextBlock x:Name="Requests" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Requests}"/></StackPanel>
+              <StackPanel Grid.Row="1" Margin="0,10,0,0"><TextBlock x:Name="Tokens" Style="{StaticResource Big}" Text="…"/><TextBlock x:Name="TokensNote" Style="{StaticResource Small}" Text="{DynamicResource S_Tokens}"/></StackPanel>
+              <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,10,0,0"><TextBlock x:Name="Cost" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Prices}"/></StackPanel>
+            </Grid>
+            <StackPanel x:Name="Chats" Margin="0,16,0,0"/>
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <TextBlock x:Name="Foot" Style="{StaticResource Small}" Margin="4,0,4,4"/>
+    </StackPanel>
+  </ScrollViewer>
+</Window>

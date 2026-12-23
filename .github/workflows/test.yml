@@ -1,0 +1,35 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Rules, counting, estimates
+        run: node --test test/unit.test.mjs
+      - name: Install on a clean PC
+        run: |
+          ./install.ps1 -ClaudeHome "$env:RUNNER_TEMP\claude" -ShortcutFolder $env:RUNNER_TEMP
+          if (-not (Test-Path "$env:RUNNER_TEMP\Limit Pause.lnk")) { throw 'no shortcut' }
+      - name: Draw the window with made-up data
+        run: |
+          node test/demo.mjs "$env:RUNNER_TEMP\demo.json"
+          $p = Start-Process "$env:RUNNER_TEMP\claude\limit-pause\LimitPause.exe" -ArgumentList "--view `"$env:RUNNER_TEMP\demo.json`" --shot `"$env:RUNNER_TEMP\window.png`" en" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'the window did not finish in a minute' }
+          if ((Get-Item "$env:RUNNER_TEMP\window.png").Length -lt 50000) { throw 'the picture is almost empty' }
+      - name: Uninstall
+        run: |
+          ./uninstall.ps1 -ClaudeHome "$env:RUNNER_TEMP\claude" -ShortcutFolder $env:RUNNER_TEMP -All
+          $left = Get-ChildItem "$env:RUNNER_TEMP\claude" -Recurse -File
+          if ($left) { throw "left behind: $($left.FullName -join ', ')" }

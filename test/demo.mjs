@@ -51,5 +51,5 @@ const reading = {
 }
 const config = cleanConfig({ on: true, five_hour: { on: true, limit: 80 }, seven_day: { on: true, limit: 90 }, seven_day_fable: { on: true, limit: 90 } })
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'limit-pause-demo-'))
-fs.writeFileSync(process.argv[2], JSON.stringify({ ...build({ data, config, reading, samples, events: events.sort((a, b) => a.t - b.t), titles, now }), isFresh: true }))
+fs.writeFileSync(process.argv[2], JSON.stringify({ ...build({ data, config, reading, samples, events: events.sort((a, b) => a.t - b.t), titles, now }), connected: 3, isFresh: true }))
 fs.rmSync(data, { recursive: true, force: true })

@@ -27,7 +27,7 @@ using System.Windows.Threading;
 
 [assembly: AssemblyTitle("Limit Pause")]
 [assembly: AssemblyProduct("Limit Pause")]
-[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 class LimitRow
@@ -40,6 +40,9 @@ class LimitRow
     public CheckBox On;
     public double? Now;    // how much is used now
     public double? Until;  // when the limit resets
+    public double? Speed;  // percent per hour
+    public double At;      // when it was measured
+    public string Name;
 }
 
 class Panel
@@ -111,6 +114,7 @@ class Panel
             "S_Switch", T("Pause is on", "Пауза включена"),
             "S_Limits", T("Account limits", "Лимиты аккаунта"),
             "S_History", T("How the weekly limit was spent", "Как тратился недельный лимит"),
+            "S_Speed", T("Current speed", "Скорость расхода"),
             "S_ByDay", T("By day", "По дням"), "S_ByWeek", T("By week", "По неделям"),
             "S_Earlier", T("One week earlier", "Неделей раньше"), "S_Later", T("One week later", "Неделей позже"),
             "S_Five", T("5 hours", "5 часов"), "S_Today", T("Today", "Сегодня"), "S_Week", T("Week", "Неделя"), "S_Month", T("30 days", "30 дней"),
@@ -126,7 +130,7 @@ class Panel
         root.Margin = margin;
         var r = new LimitRow
         {
-            Key = key, Root = root,
+            Key = key, Root = root, Name = title,
             Title = (TextBlock)root.FindName("Title"), Used = (TextBlock)root.FindName("Used"),
             Reset = (TextBlock)root.FindName("Reset"), Split = (TextBlock)root.FindName("Split"), OnText = (TextBlock)root.FindName("OnText"),
             Mine = (ColumnDefinition)root.FindName("MineColumn"), Other = (ColumnDefinition)root.FindName("OtherColumn"), Free = (ColumnDefinition)root.FindName("FreeColumn"),
@@ -139,7 +143,7 @@ class Panel
         {
             if (r.Limit.Value < 1) { r.Limit.Value = 1; return; }
             ShowThreshold(r);
-            if (!isLoading) { ShowState(); saveSoon.Stop(); saveSoon.Start(); }
+            if (!isLoading) { ShowState(); ShowSpeed(); saveSoon.Stop(); saveSoon.Start(); }
         };
         OnToggle(r.On, delegate { ShowThreshold(r); });
         rows.Add(r);
@@ -149,7 +153,7 @@ class Panel
     // Checked and Unchecked rather than Click: that way the mouse, the keyboard and accessibility tools all work.
     void OnToggle(CheckBox box, Action also)
     {
-        RoutedEventHandler changed = delegate { also(); if (isLoading) return; ShowState(); Save(); };
+        RoutedEventHandler changed = delegate { also(); if (isLoading) return; ShowState(); ShowSpeed(); Save(); };
         box.Checked += changed;
         box.Unchecked += changed;
     }
@@ -184,8 +188,8 @@ class Panel
     {
         bool light = theme == "light" || theme == null && IsSystemLight();
         var colors = light
-            ? new[] { "Bg", "#F5F4F0", "Card", "#FFFFFF", "Ink", "#23211E", "Muted", "#6A665E", "Track", "#E6E3DB", "Mine", "#C65D3B", "Other", "#8F9BA8", "Good", "#2E7D5B", "Dot", "#FFFFFF", "Warm", "#FBE9C8", "Hover", "#F1EFE9", "Line", "#D8D4CA" }
-            : new[] { "Bg", "#1C1B1A", "Card", "#282624", "Ink", "#F1EEE8", "Muted", "#ACA79D", "Track", "#3D3A37", "Mine", "#E07B57", "Other", "#7F8C9A", "Good", "#3F9A72", "Dot", "#FFFFFF", "Warm", "#4A3A1C", "Hover", "#322F2D", "Line", "#4A4642" };
+            ? new[] { "Bg", "#F5F4F0", "Card", "#FFFFFF", "Ink", "#23211E", "Muted", "#6A665E", "Track", "#E6E3DB", "Mine", "#C65D3B", "Other", "#8F9BA8", "Good", "#2E7D5B", "Dot", "#FFFFFF", "Warm", "#FBE9C8", "Hover", "#F1EFE9", "Line", "#D8D4CA", "Alert", "#A04A00" }
+            : new[] { "Bg", "#1C1B1A", "Card", "#282624", "Ink", "#F1EEE8", "Muted", "#ACA79D", "Track", "#3D3A37", "Mine", "#E07B57", "Other", "#7F8C9A", "Good", "#3F9A72", "Dot", "#FFFFFF", "Warm", "#4A3A1C", "Hover", "#322F2D", "Line", "#4A4642", "Alert", "#F0B454" };
         for (int i = 0; i < colors.Length; i += 2)
         {
             var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i + 1]));
@@ -219,6 +223,15 @@ class Panel
         if (d.Date == DateTime.Now.Date) return at;
         if (d.Date == DateTime.Now.Date.AddDays(1)) return T("tomorrow ", "завтра ") + at;
         return isRussian ? d.ToString("dd.MM", Culture) + " (" + d.ToString("ddd", Culture).ToLower(Culture) + ") " + at : d.ToString("ddd, MMM d", Culture) + " " + at;
+    }
+
+    // A forecast is not exact: five minutes within a day, only the date beyond it.
+    static string Ahead(double ms)
+    {
+        ms = Math.Round(ms / 300e3) * 300e3;
+        var d = Local(ms);
+        if (d - DateTime.Now < TimeSpan.FromHours(24)) return When(ms);
+        return isRussian ? d.ToString("dd.MM", Culture) + " (" + d.ToString("ddd", Culture).ToLower(Culture) + ")" : "on " + d.ToString("ddd, MMM d", Culture);
     }
 
     // The same moment after "until" or "as of", where English needs no "at" for today.
@@ -283,6 +296,8 @@ class Panel
             r.Root.Visibility = Is(l, "isAbsent") ? Visibility.Collapsed : Visibility.Visible;
             r.Now = known ? used : null;
             r.Until = reset;
+            r.Speed = Num(Get(l, "speed"));
+            r.At = NumOr(Get(l, "time"), 0);
             r.Used.Text = known ? Percent(used.Value) : T("no data", "нет данных");
             r.Used.FontSize = known ? 22 : 14;
             r.Reset.Text = !known ? "" : reset.HasValue ? T("resets ", "сброс ") + When(reset.Value) : T("limit was reset", "лимит сброшен");
@@ -300,12 +315,14 @@ class Panel
             }
         }
         ShowState();
+        ShowSpeed();
         ShowWaiting();
         ShowHistory();
         ShowPeriod();
         Find<TextBlock>("Foot").Text = newest > 0
-            ? T("Percentages are as of " + Moment(newest) + ". Every reply in any chat updates them. You can close this window, the pause works without it.",
-                "Проценты получены " + When(newest) + " и обновляются с каждым ответом любого чата. Окно можно закрыть, пауза работает и без него.")
+            ? NumOr(Get(view, "connected"), 0) == 0 ? T("Percentages are as of " + Moment(newest) + ".", "Проценты получены " + When(newest) + ".")
+            : T("Percentages are as of " + Moment(newest) + ". Chats with the mod keep them up to date. You can close this window, the pause works without it.",
+                "Проценты получены " + When(newest) + ", их обновляют чаты с модом. Окно можно закрыть, пауза работает и без него.")
             : T("No percentages yet. They arrive with the first reply in a chat opened after the installation.",
                 "Процентов пока нет: они придут с первым ответом чата, открытого после установки.");
     }
@@ -326,12 +343,53 @@ class Panel
         double until = 0;
         foreach (var r in full) until = Math.Max(until, r.Until.Value);
         bool isOnlyFable = full.Count == 1 && full[0].Key == Fable;
-        Find<TextBlock>("State").Text = on && active > 0 ? T("Pause is on", "Пауза включена") : T("Pause is off", "Пауза выключена");
-        Find<TextBlock>("StateNote").Text = !on ? T("Chats are never paused. You can still set the thresholds in advance.", "Чаты не останавливаются. Пороги можно выбрать заранее.")
+        // Without a single chat that reports percentages the pause cannot work, and that must be impossible to miss.
+        bool isBlind = on && active > 0 && view != null && NumOr(Get(view, "connected"), 0) == 0;
+        Find<TextBlock>("State").Text = isBlind ? T("Pause is on, but cannot work yet", "Пауза включена, но пока не работает") : on && active > 0 ? T("Pause is on", "Пауза включена") : T("Pause is off", "Пауза выключена");
+        Find<TextBlock>("State").SetResourceReference(TextBlock.ForegroundProperty, isBlind ? "Alert" : "Ink");
+        Find<TextBlock>("StateNote").Text = isBlind ? T("No open chat reports percentages. Open a new chat, or type /reload-plugins in one that is already open.", "Ни один открытый чат не передаёт проценты. Открой новый чат или набери /reload-plugins в любом из открытых.")
+            : !on ? T("Chats are never paused. You can still set the thresholds in advance.", "Чаты не останавливаются. Пороги можно выбрать заранее.")
             : active == 0 ? T("No limit is being watched, so chats are never paused.", "Все лимиты сняты с контроля, поэтому чаты не останавливаются.")
             : isOnlyFable ? T("The Fable threshold is reached: Fable chats wait until " + Moment(until) + ", other chats keep working.", "Порог Fable уже достигнут: чаты на Fable стоят до сброса " + When(until) + ", остальные работают.")
             : full.Count > 0 ? T("The threshold is reached: chats wait until " + Moment(until) + ". Raise the threshold to continue sooner.", "Порог уже достигнут: чаты стоят до сброса " + When(until) + ". Чтобы продолжить раньше, подними порог.")
             : T("Any chat stops at the threshold you set and resumes by itself after the reset.", "Любой чат остановится на выбранном пороге и сам продолжит после сброса лимита.");
+    }
+
+    void ShowSpeed()
+    {
+        var box = Find<Grid>("Speed");
+        box.Children.Clear();
+        box.ColumnDefinitions.Clear();
+        box.RowDefinitions.Clear();
+        foreach (double width in new[] { 1.0, 1.05, 1.6 }) box.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width, GridUnitType.Star) });
+        foreach (var r in rows)
+        {
+            if (r.Root.Visibility != Visibility.Visible) continue;
+            bool isWeek = r.Key != "five_hour";
+            double limit = r.On.IsChecked == true ? r.Limit.Value : 100, used = r.Now ?? 0, speed = r.Speed ?? 0;
+            string rate = !r.Speed.HasValue ? T("no fresh data", "нет свежих данных") : About(isWeek ? speed * 24 : speed) + (isWeek ? T(" a day", " в день") : T(" an hour", " в час"));
+            string ahead = "";
+            if (r.Speed.HasValue && r.Until.HasValue)
+            {
+                double at = speed > 0.02 ? r.At + (limit - used) / speed * 3600e3 : double.MaxValue;
+                ahead = used >= limit ? T("threshold reached", "порог достигнут") : at >= r.Until.Value ? T("lasts until the reset", "до сброса хватит") : (int)limit + "% " + Ahead(at);
+            }
+            int row = box.RowDefinitions.Count;
+            box.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var texts = new[] { new TextBlock { Text = r.Name }, new TextBlock { Text = rate }, Note(ahead) };
+            for (int i = 0; i < texts.Length; i++)
+            {
+                texts[i].Margin = new Thickness(0, 3, 0, 3);
+                texts[i].TextWrapping = TextWrapping.NoWrap;
+                if (i == 2) texts[i].TextAlignment = TextAlignment.Right;
+                Grid.SetRow(texts[i], row);
+                Grid.SetColumn(texts[i], i);
+                box.Children.Add(texts[i]);
+            }
+            if (!r.Speed.HasValue) { Grid.SetColumnSpan(texts[1], 2); texts[1].SetResourceReference(TextBlock.ForegroundProperty, "Muted"); }
+        }
+        box.ToolTip = T("The 5-hour speed is measured over the last hour, the weekly ones over the last day. On the right is when your threshold is reached at this speed.",
+            "Скорость за 5 часов считается по последнему часу, за неделю — по последним суткам. Справа — когда при такой скорости будет достигнут твой порог.");
     }
 
     void ShowWaiting()
@@ -608,12 +666,31 @@ class Panel
                 }
             }
             catch (Exception e) { problem = e.Message; }
+            RetireGuard();
             window.Dispatcher.BeginInvoke((Action)delegate
             {
                 isBusy = false;
                 if (problem != null) Find<TextBlock>("Foot").Text = T("Could not read the data: ", "Не удалось прочитать данные: ") + problem.Substring(0, Math.Min(300, problem.Length));
             });
         });
+    }
+
+    // The guard hook in settings.json is only needed for chats that were open before the installation.
+    // Once they are all gone, it is removed.
+    static void RetireGuard()
+    {
+        try
+        {
+            string flag = Path.Combine(Home, "guard.on"), claude = Path.GetDirectoryName(Home.TrimEnd('\\'));
+            if (!File.Exists(flag)) return;
+            var born = Directory.GetCreationTime(Path.Combine(claude, @"skills\limit-pause"));
+            foreach (var p in Process.GetProcessesByName("claude"))
+                using (p) try { if (Regex.IsMatch(p.MainModule.FileName, @"claude-code|\\\.local\\|\\npm\\") && p.StartTime < born) return; } catch { }
+            string args = "\"" + Path.Combine(Home, "settings.mjs") + "\" remove \"" + Path.Combine(claude, "settings.json") + "\" \"" + Path.Combine(Home, "guard.mjs") + "\"";
+            using (var p = Process.Start(new ProcessStartInfo(Node(), args) { UseShellExecute = false, CreateNoWindow = true }))
+                if (p.WaitForExit(15000) && p.ExitCode == 0) File.Delete(flag);
+        }
+        catch { } // try again at the next refresh
     }
 
     static Dictionary<string, object> Parse(string json)

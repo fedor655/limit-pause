@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { change } from '../src/settings.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url)), src = path.join(here, '..', 'src')
 const base = path.join(process.env.E2E_DIR ?? os.tmpdir(), 'limit-pause-e2e')
@@ -59,6 +60,11 @@ async function session({ name, api, config, limits, rawLimits, isLate = false, m
       .replace('signal: AbortSignal): Promise<void> {', 'signal: AbortSignal, budget?: any): Promise<void> {')
       .replace('{ time: now, text, until })', '{ time: now, text, until, budget: budget?.remainingMs })'))
   }
+  const installGuard = () => {
+    for (const f of ['guard.mjs', 'policy.mjs']) fs.writeFileSync(path.join(data, f), fs.readFileSync(path.join(src, f)))
+    change('add', path.join(cfg, 'settings.json'), path.join(data, 'guard.mjs'))
+  }
+  fs.writeFileSync(path.join(cfg, 'settings.json'), '{}')
   if (!isLate) installMod()
   if (config) fs.writeFileSync(path.join(data, 'config.json'), typeof config === 'string' ? config : JSON.stringify(config))
   if (limits) fs.writeFileSync(path.join(data, 'limits.json'), JSON.stringify(limits))
@@ -109,12 +115,13 @@ async function session({ name, api, config, limits, rawLimits, isLate = false, m
   const marks = () => fs.readdirSync(path.join(data, 'waiting')).filter(f => f.endsWith('.json')).map(f => readJson(path.join(data, 'waiting', f))).filter(m => m?.time)
   const answers = () => out.filter(x => x.type === 'result')
   return {
-    debug, asked, installMod, send, until, marks, answers,
+    debug, asked, installMod, installGuard, send, until, marks, answers,
     requests: () => fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(x => JSON.parse(x)).filter(x => x.request && x.tools > 0),
     say: text => { send({ type: 'user', message: { role: 'user', content: text } }); return Date.now() },
     reply: (n = 1, ms = 40000) => until(() => answers().length >= n, ms, 'a reply'),
     paused: (ms = 40000) => until(() => marks()[0], ms, 'the pause'),
     json: n => readJson(path.join(data, n)),
+    write: (n, v) => fs.writeFileSync(path.join(data, n), JSON.stringify(v)),
     set: c => { fs.writeFileSync(path.join(data, 'config.tmp'), JSON.stringify(c)); fs.renameSync(path.join(data, 'config.tmp'), path.join(data, 'config.json')) },
     close: async () => { child.kill(); mock.kill(); await sleep(400) },
   }
@@ -207,6 +214,49 @@ const scenarios = {
     s.installMod()
     s.say('/reload-plugins'); await s.reply(2); s.say('again'); await s.reply(3)
     await s.until(() => s.json('limits.json')?.five_hour?.used === 42.5, 5000, 'the first reading')
+  }],
+  guard: ['the guard pauses a chat that was open before the installation', { api: { ...API, five: 10 }, config: ON, isLate: true }, async s => {
+    s.say('hello'); await s.reply(1)
+    s.write('limits.json', HOUR_LEFT(85)); s.installGuard(); await sleep(4000)
+    s.say('again'); const { text } = await s.paused()
+    await sleep(6000)
+    ok(s.requests().length === 1, 'a request left during the pause')
+    const t = Date.now(); s.set({ ...ON, on: false }); await s.reply(2)
+    await s.until(() => !s.marks().length, 6000, 'the mark to go')
+    return `${text}; resumed ${secs(s.requests()[1].t - t)} after switching off`
+  }],
+  guardturn: ['the guard stops a chat without the mod in the middle of a turn', { api: { ...API, five: 10, tools: 12 }, config: ON, isLate: true }, async s => {
+    s.installGuard(); await sleep(1500)
+    s.say('do twelve steps'); await s.until(() => s.requests().length >= 2, 20000, 'the second request')
+    s.write('limits.json', HOUR_LEFT(85)); await s.paused()
+    const before = s.requests().length; await sleep(6000)
+    ok(s.requests().length === before && before < 12, `requests before the pause: ${before}, after: ${s.requests().length}`)
+    s.set({ ...ON, on: false }); await s.reply()
+    return `stopped after ${before} of 13 requests`
+  }],
+  guardagent: ['the guard stops a working subagent too', { api: { ...API, five: 10, tools: 12, agents: 1 }, config: ON, isLate: true }, async s => {
+    s.installGuard(); await sleep(1500)
+    s.say('start a subagent'); await s.until(() => s.requests().filter(r => r.sub).length >= 2, 20000, 'the subagent')
+    s.write('limits.json', HOUR_LEFT(85)); await s.paused(); await sleep(3000)
+    const before = s.requests().filter(r => r.sub).length; await sleep(5000)
+    ok(s.requests().filter(r => r.sub).length === before && before < 12, 'the subagent went on: ' + s.requests().filter(r => r.sub).length)
+    s.set({ ...ON, on: false }); await s.until(() => s.requests().filter(r => r.sub).length > before, 20000, 'the subagent to resume')
+    return `the subagent stopped after ${before} of 13 requests`
+  }],
+  guardboth: ['with the mod in the chat the guard steps aside', { api: { ...API, five: 85, tools: 2 }, config: ON }, async s => {
+    s.installGuard(); await sleep(1500)
+    s.say('do two steps'); const mark = await s.paused(); await sleep(6000)
+    ok(mark.budget !== undefined && s.marks().every(m => m.budget !== undefined), 'the pause is not held by the mod')
+    s.set({ ...ON, on: false }); await s.reply()
+  }],
+  expired: ['a finished window does not make old percentages look fresh', () => { const at = sec(Date.now()) + 14; return { api: { ...API, fiveReset: at, delay: 3000 }, config: { ...ON, on: false }, at: at * 1000 } }, async (s, { at }) => {
+    s.say('hello'); await s.reply(1)
+    await s.until(() => s.json('limits.json')?.seven_day.used === 61, 5000, 'the first reading')
+    await sleep(Math.max(0, at - Date.now()) + 1500) // the 5-hour window is over and disappears from the chat's list
+    s.write('limits.json', { time: Date.now(), seven_day: { used: 5, resetsAt: API.sevenReset * 1000 } }) // meanwhile the weekly limit was reset, another chat knows
+    s.say('again'); await s.until(() => s.requests().length === 2, 20000, 'the second request')
+    const { seven_day } = s.json('limits.json') // the reply is still on its way
+    ok(seven_day.used === 5, 'an old percentage passed for a fresh one: ' + JSON.stringify(seven_day))
   }],
   stop: ['Stop during a pause ends the turn and sends nothing', { api: API, config: ON, limits: HOUR_LEFT(99) }, async s => {
     s.say('hello'); await s.paused()

@@ -128,7 +128,15 @@
           </Border>
         </StackPanel>
 
-        <Border Grid.Column="2" Style="{StaticResource Card}">
+        <Grid Grid.Column="2">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock Text="{DynamicResource S_Speed}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
+            <Grid x:Name="Speed"/>
+          </StackPanel>
+        </Border>
+        <Border Grid.Row="1" Style="{StaticResource Card}">
           <StackPanel>
             <TextBlock x:Name="LocalTitle" FontSize="16" FontWeight="SemiBold" Margin="0,4,0,10"/>
             <StackPanel Orientation="Horizontal" Margin="-12,0,0,14">
@@ -148,6 +156,7 @@
             <StackPanel x:Name="Chats" Margin="0,16,0,0"/>
           </StackPanel>
         </Border>
+        </Grid>
       </Grid>
 
       <TextBlock x:Name="Foot" Style="{StaticResource Small}" Margin="4,0,4,4"/>

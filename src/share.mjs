@@ -118,15 +118,33 @@ export function percents(events, parts, w) {
 
 const total = (list, from, to) => list.reduce((a, c) => (c.t >= from && c.t < to ? a + c.percent : a), 0)
 
-// This PC's share of the current window. If the limit was reset early, counting starts at the last drop.
-export function localShare(list, samples, w, from, to) {
+// When counting of the current window starts: at its beginning, or at the last drop if the limit was reset early.
+function countedFrom(samples, w, from, to) {
   let start = from, prev = null
   for (const s of samples) {
     if (typeof s[w] !== 'number' || s.t < from || s.t > to) continue
     if (prev && s[w] < prev.v - RESET) start = prev.t
     prev = { t: s.t, v: s[w] }
   }
-  return total(list, start, to + 1)
+  return start
+}
+
+// This PC's share of the current window.
+export const localShare = (list, samples, w, from, to) => total(list, countedFrom(samples, w, from, to), to + 1)
+
+// How fast a limit is being spent, in percent per hour: the 5-hour limit over the last hour, weekly ones over the last day.
+const SPAN = { five_hour: HOUR, seven_day: 24 * HOUR, seven_day_fable: 24 * HOUR }
+const STALE = { five_hour: HOUR / 3, seven_day: 6 * HOUR, seven_day_fable: 6 * HOUR }
+export function speed(samples, w, from, now, used, usedAt) {
+  if (now - usedAt > STALE[w]) return null
+  const start = countedFrom(samples, w, from, usedAt), begin = Math.max(start, usedAt - SPAN[w])
+  if (usedAt - begin < HOUR / 6) return null // too early to tell
+  const points = [{ t: start, v: 0 }]
+  for (const s of samples) if (typeof s[w] === 'number' && s.t > start && s.t < usedAt && s[w] >= points.at(-1).v) points.push({ t: s.t, v: s[w] })
+  points.push({ t: usedAt, v: Math.max(used, points.at(-1).v) })
+  const i = points.findIndex(p => p.t >= begin), b = points[i], a = points[i - 1] ?? b
+  const before = b.t > a.t ? a.v + (b.v - a.v) * (begin - a.t) / (b.t - a.t) : b.v
+  return (points.at(-1).v - before) / ((usedAt - begin) / HOUR)
 }
 
 // How a weekly limit was spent day by day: this PC and other devices, in percent of the limit.

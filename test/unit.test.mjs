@@ -9,6 +9,7 @@ import * as P from '../src/policy.mjs'
 import * as U from '../src/usage.mjs'
 import * as S from '../src/share.mjs'
 import * as V from '../src/view.mjs'
+import * as G from '../src/settings.mjs'
 
 const H = 3600e3, DAY = 24 * H, T = Date.parse('2026-12-23T08:00:00Z')
 const ON = P.cleanConfig({ on: true, five_hour: { on: true, limit: 80 }, seven_day: { on: true, limit: 90 } })
@@ -228,7 +229,62 @@ test('after an early reset the current share counts from it', () => {
   assert.equal(S.localShare(list, samples.slice(0, 2), 'seven_day', from, T), 43)
 })
 
+test('speed: an hour for the 5-hour limit, a day for the weekly ones', () => {
+  const from = T - 4 * H
+  const five = [{ t: T - 3 * H, five_hour: 10 }, { t: T - 90 * 60e3, five_hour: 20 }, { t: T - 30 * 60e3, five_hour: 32 }]
+  near(S.speed(five, 'five_hour', from, T, 38, T), 12, 0.001, '26% an hour ago, 38% now')
+  near(S.speed([], 'five_hour', T - 30 * 60e3, T, 6, T), 12, 0.001, 'half an hour into a new window')
+  assert.equal(S.speed([], 'five_hour', T - 5 * 60e3, T, 1, T), null, 'five minutes are too few')
+  assert.equal(S.speed(five, 'five_hour', from, T + H, 38, T), null, 'an hour without readings: the speed is unknown')
+  assert.equal(S.speed(five, 'five_hour', from, T, 32, T) >= 0, true)
+  const week = [{ t: T - 30 * H, seven_day: 40 }, { t: T - 24 * H, seven_day: 44 }, { t: T - 2 * H, seven_day: 54 }]
+  near(S.speed(week, 'seven_day', T - 3 * DAY, T, 56, T) * 24, 12, 0.001, 'percent a day')
+  const early = [{ t: T - 10 * H, seven_day: 98 }, { t: T - 9 * H, seven_day: 0 }, { t: T - 4 * H, seven_day: 10 }]
+  near(S.speed(early, 'seven_day', T - 3 * DAY, T, 15, T), 1.5, 0.001, 'after an early reset only the new count matters')
+})
+
+// --- The guard hook in settings.json ---
+
+test('the guard is added and removed without touching anything else', () => {
+  const guard = 'C:\\Users\\me\\.claude\\limit-pause\\guard.mjs'
+  const mine = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo hi' }] }
+  for (const old of [{}, { model: 'opus' }, { hooks: {} }, { hooks: { PostToolBatch: [mine], Stop: [mine] }, env: { A: '1' } }]) {
+    const added = G.add(old, guard, 'node.exe')
+    assert.equal(added.hooks.UserPromptSubmit.length, 1)
+    assert.deepEqual(added.hooks.PostToolBatch.at(-1).hooks[0].args, [guard])
+    assert.deepEqual(G.add(added, guard, 'node.exe'), added, 'adding twice changes nothing')
+    assert.deepEqual(G.remove(added, guard.toUpperCase()), Object.keys(old.hooks ?? {}).length ? old : (({ hooks, ...rest }) => rest)(old), 'back to what it was')
+  }
+  assert.deepEqual(G.remove({ hooks: { Stop: [mine] } }, guard), { hooks: { Stop: [mine] } })
+})
+test('settings.json: formatting is kept, a broken file is left alone', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'settings ')), file = path.join(dir, 'settings.json'), backup = path.join(dir, 'backup.json'), guard = path.join(dir, 'guard.mjs')
+  const text = '{\n    "model": "opus",\n    "hooks": {\n        "Stop": []\n    }\n}\n'
+  fs.writeFileSync(file, text)
+  G.change('add', file, guard, backup)
+  assert.match(fs.readFileSync(file, 'utf8'), /^\{\n    "model"[^]*guard\.mjs[^]*\}\n$/)
+  assert.equal(fs.readFileSync(backup, 'utf8'), text)
+  G.change('remove', file, guard)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), JSON.parse(text))
+  fs.writeFileSync(file, '{ "model": oops')
+  assert.throws(() => G.change('add', file, guard, backup))
+  assert.equal(fs.readFileSync(file, 'utf8'), '{ "model": oops')
+  fs.rmSync(file); G.change('remove', file, guard); assert.equal(fs.existsSync(file), false)
+  G.change('add', file, guard); assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).hooks.PostToolBatch.length, 1)
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['backup.json', 'settings.json'], 'no leftovers')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 // --- What the window gets ---
+
+test('only chats that reported lately count as connected', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chats '))
+  assert.equal(V.countConnected(dir, T), 0)
+  fs.mkdirSync(path.join(dir, 'chats'))
+  for (const [n, ago] of [['a', 30e3], ['b', 100e3], ['c', 10 * 60e3]]) fs.writeFileSync(path.join(dir, 'chats', n + '.json'), JSON.stringify({ time: T - ago }))
+  assert.equal(V.countConnected(dir, T), 2)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
 
 test('finished weeks are archived and shown when the transcripts are gone', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive ')), file = path.join(dir, 'weeks.json')

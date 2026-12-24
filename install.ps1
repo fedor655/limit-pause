@@ -27,7 +27,7 @@ $build = Join-Path ([IO.Path]::GetTempPath()) ("limit-pause-" + [guid]::NewGuid(
 if ($LASTEXITCODE -ne 0) { throw 'The window did not compile.' }
 try { Copy-Item $build $exe -Force } catch { throw "Close the Limit Pause window and run this script again. ($($_.Exception.Message))" } finally { Remove-Item $build -Force -Confirm:$false }
 
-foreach ($f in 'policy.mjs', 'usage.mjs', 'share.mjs', 'view.mjs', 'collect.mjs') { Copy-Item (Join-Path $src $f) $app -Force }
+foreach ($f in 'policy.mjs', 'usage.mjs', 'share.mjs', 'view.mjs', 'collect.mjs', 'guard.mjs', 'settings.mjs') { Copy-Item (Join-Path $src $f) $app -Force }
 $utf8 = New-Object Text.UTF8Encoding $false
 [IO.File]::WriteAllText((Join-Path $app 'node.txt'), $node, $utf8)
 $config = Join-Path $app 'config.json'
@@ -40,11 +40,20 @@ $settings | Add-Member lang $Language -Force
 [IO.File]::WriteAllText($config, ($settings | ConvertTo-Json -Compress), $utf8)
 
 # The mod. Claude Code loads it by itself in every new chat.
+$born = if (Test-Path $mod) { (Get-Item $mod).CreationTime } else { Get-Date }
 foreach ($d in '.claude-plugin', 'hooks', 'types') {
     New-Item -ItemType Directory -Force (Join-Path $mod $d) | Out-Null
     Copy-Item (Join-Path $src "mod\$d\*") (Join-Path $mod $d) -Force
 }
 Copy-Item (Join-Path $src 'policy.mjs') (Join-Path $mod 'hooks') -Force
+
+# Chats that are open right now cannot load the mod, but they do notice new hooks in settings.json.
+# The guard hook covers them until they are closed, then the window removes it.
+$open = @(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -match 'claude-code|\\\.local\\|\\npm\\' -and $_.StartTime -lt $born })
+if ($open) {
+    & $node (Join-Path $app 'settings.mjs') add (Join-Path $ClaudeHome 'settings.json') (Join-Path $app 'guard.mjs') (Join-Path $app 'settings.backup.json')
+    if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText((Join-Path $app 'guard.on'), '', $utf8) } else { Write-Warning 'settings.json could not be changed. Type /reload-plugins in open chats to cover them.' }
+}
 
 # The shortcut
 $name = if ($Language -eq 'ru') { 'Пауза Claude' } else { 'Limit Pause' }
@@ -59,4 +68,5 @@ Write-Host "Window:   $exe"
 Write-Host "Mod:      $mod"
 Write-Host "Shortcut: $($link.FullName)"
 Write-Host ''
-Write-Host 'New chats use the mod right away. In chats that are already open, type /reload-plugins or restart Claude.'
+if ($open) { Write-Host "Open chats are covered by a temporary hook in $(Join-Path $ClaudeHome 'settings.json')." }
+Write-Host 'Open one new chat, or type /reload-plugins in an open one: at least one chat with the mod has to report the percentages.'

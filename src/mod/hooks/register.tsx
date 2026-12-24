@@ -1,7 +1,9 @@
 // The Limit Pause mod. It runs inside every Claude Code chat:
 //  1) after a reply from the model it saves the limit percentages to a shared file;
 //  2) now and then it asks the Claude app for its summary, the only place that reports the weekly Fable limit;
-//  3) before the next request to the model it waits if usage has reached the chosen threshold.
+//  3) before the next request to the model it waits if usage has reached the chosen threshold;
+//  4) every minute it reports that this chat is covered, and fetches percentages if anyone needs them.
+// Chats that were open before the installation do not have the mod, guard.mjs covers them.
 // The rules are in policy.mjs, settings and readings are in ~/.claude/limit-pause.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
@@ -25,11 +27,14 @@ const APP = 'ccd_session_mgmt' // the Claude app's own server, it has the usage 
 const ASK_AFTER_FABLE = 60_000 // at most once a minute for all chats together while Fable is working
 const ASK_ON_PAUSE = 120_000 // no replies arrive during a pause, but the limit can be reset early
 const ASK_USUALLY = 600_000
+const BEAT = 60_000
+const WANTED_FOR = 180_000 // the guard and the window touch the file "wanted" while they need fresh percentages
+const RECENT_FOR = 6 * 3600_000 // readings kept to work out the speed
 
 let skipUntil = 0 // "Continue this chat": the chat does not wait until this time
 let waiting = 0 // how many requests of this chat are waiting now, the main one and subagents
 let isShown = false // the pause is shown in the chat and marked in the waiting folder
-let known: string | undefined // the percentages this chat has already seen
+let known: Record<string, string> | undefined // the percentages this chat has already seen
 let latest: Reading | null = null // this chat's last reading: it is in memory before it is in the file
 let files = 0
 let canRename = true // old Claude Code versions cannot rename or remove files
@@ -93,6 +98,14 @@ async function newest($: EngineInterface): Promise<Reading | null> {
 async function save($: EngineInterface, reading: Reading): Promise<void> {
   await writeJson($, 'limits.json', mergeReading(cleanReading(await readJson($, 'limits.json')), reading))
 
+  // Readings of the last hours, one a minute: the window works out the speed from them.
+  const recent = await readJson($, 'recent.json')
+  const readings: number[][] = Array.isArray(recent) ? recent : []
+  if (reading.time - (readings.at(-1)?.[0] ?? 0) >= BEAT) {
+    const fresh = [reading.time, ...WINDOWS.map(w => reading[w]?.used ?? null)] as number[]
+    await writeJson($, 'recent.json', [...readings.filter(r => Number(r[0]) > reading.time - RECENT_FOR), fresh])
+  }
+
   // The history of percentages: the window uses it to tell this PC from other devices.
   // A mark is written only when some window has moved a noticeable step since its last mark.
   const steps = WINDOWS.map(w => (reading[w] ? `${Math.floor(reading[w].used / (MARK_STEP[w] ?? 1))}/${reading[w].resetsAt}` : ''))
@@ -127,14 +140,15 @@ async function askApp($: EngineInterface, every: number): Promise<void> {
 }
 
 // Old percentages must not pass for fresh ones. They are saved only when a new reply brought them or when they
-// changed since the last look, which is how a subagent sees the reply it was started from.
+// changed since the last look, which is how a subagent sees the reply it was started from. A window that is over
+// disappears from the list: that is not news about the other windows.
 async function sync($: EngineInterface, hasAnswer: boolean): Promise<void> {
   const now = await $.clock.now()
   const { rateLimits } = await $.session.usage()
-  const current = JSON.stringify(rateLimits)
-  const isNew = hasAnswer || (known !== undefined && current !== known)
-  known = current
-  const reading = isNew ? toReading(rateLimits, now) : null
+  const before = known
+  known = Object.fromEntries(rateLimits.map(l => [l.kind, `${l.percentUsed}/${l.resetsAt}`]))
+  const fresh = hasAnswer ? rateLimits : rateLimits.filter(l => before !== undefined && before[l.kind] !== known?.[l.kind])
+  const reading = toReading(fresh, now)
   if (reading === null) return
   latest = mergeReading(latest, reading)
   await save($, reading)
@@ -196,9 +210,18 @@ async function waitForLimits($: EngineInterface, model: string, signal: AbortSig
   }
 }
 
+async function beat($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  await writeJson($, `chats/${await $.session.id()}.json`, { time: now })
+  const wantedAt = await $.fs.stat(`${folder($)}/wanted`).then(s => s.mtimeMs, () => 0)
+  if (now - wantedAt < WANTED_FOR) await askApp($, ASK_ON_PAUSE)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await update($, hold, () => null)
+    await beat($)
+    $.clock.every(BEAT, () => beat($))
     $.clock.after(5000, () => askApp($, ASK_USUALLY))
     return next(e)
   })

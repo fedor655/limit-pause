@@ -5,17 +5,20 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanConfig, cleanReading, LENGTH_MS, WINDOWS, windowState } from './policy.mjs'
 import { by, KEEP_DAYS, sum, update, writeAtomic } from './usage.mjs'
-import { epochs, localShare, percents, weekHistory } from './share.mjs'
+import { epochs, localShare, percents, speed, weekHistory } from './share.mjs'
 
 const DAY = 86400e3, WEEK = LENGTH_MS.seven_day
 const WEEKS_SHOWN = 12
 const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')) } catch { return null } }
 
-// Percentages over time: the mod's marks and the history kept by the Claude app itself.
+// Percentages over time: the mod's marks and recent readings, and the history kept by the Claude app itself.
 export function readSamples(data, appDirs) {
   const out = []
   for (const m of readJson(path.join(data, 'marks.json')) ?? []) {
     if (Array.isArray(m)) out.push({ t: m[0], five_hour: m[1], seven_day: m[3], seven_day_fable: m[5] })
+  }
+  for (const r of readJson(path.join(data, 'recent.json')) ?? []) {
+    if (Array.isArray(r)) out.push({ t: r[0], five_hour: r[1], seven_day: r[2], seven_day_fable: r[3] })
   }
   for (const dir of appDirs) {
     const list = readJson(path.join(dir, 'plan-usage-history.json'))?.samples
@@ -39,6 +42,14 @@ export function readWaiting(data, titles, now) {
   return out
 }
 
+// Chats that have the mod report every minute. They supply the percentages for everyone.
+export function countConnected(data, now) {
+  const dir = path.join(data, 'chats')
+  let names = []
+  try { names = fs.readdirSync(dir).filter(n => n.endsWith('.json')) } catch {}
+  return names.filter(n => now - (readJson(path.join(dir, n))?.time ?? 0) < 180e3).length
+}
+
 // What this PC spent in a period: numbers and the most expensive chats. Events are sorted by time.
 function summary(events, titles, from, to = Infinity) {
   const first = t => { let a = 0, b = events.length; while (a < b) { const m = (a + b) >> 1; if (events[m].t < t) a = m + 1; else b = m } return a }
@@ -50,7 +61,7 @@ function summary(events, titles, from, to = Infinity) {
     if (had) { had.cost += c.cost; had.requests += c.requests; had.messages += c.messages }
     else chats.set(title, { title, cost: c.cost, requests: c.requests, messages: c.messages })
   }
-  return { ...sum(part, from, to), chats: [...chats.values()].filter(c => c.requests).sort((a, b) => b.cost - a.cost).slice(0, 8) }
+  return { ...sum(part, from, to), chats: [...chats.values()].filter(c => c.requests).sort((a, b) => b.cost - a.cost).slice(0, 6) }
 }
 
 export function build({ data, config, reading, samples, events, titles, archive = {}, now }) {
@@ -68,7 +79,7 @@ export function build({ data, config, reading, samples, events, titles, archive 
     const from = (s.resetsAt ?? now) - LENGTH_MS[w]
     if (w !== 'seven_day_fable') periods[w] = { from }
     const list = parts && s.known && s.resetsAt ? percents(events, parts, w) : null
-    limits[w] = { known: s.known, used: s.used, resetsAt: s.resetsAt, time: s.time ?? null, local: list && Math.min(localShare(list, samples, w, from, s.time), s.used) }
+    limits[w] = { known: s.known, used: s.used, resetsAt: s.resetsAt, time: s.time ?? null, local: list && Math.min(localShare(list, samples, w, from, s.time), s.used), speed: s.known && s.resetsAt ? speed(samples, w, from, now, s.used, s.time) : null }
   }
   // The app was asked and did not mention Fable: this plan has no separate Fable limit.
   limits.seven_day_fable.isAbsent = !reading?.seven_day_fable && (reading?.asked ?? 0) > 0
@@ -84,7 +95,7 @@ export function build({ data, config, reading, samples, events, titles, archive 
     for (const d of week.days) if (!d.isFuture) d.stats = summary(events, titles, d.from, d.to)
     weeks[from] = { ...week, isNow, stats: summary(events, titles, from, to) }
   }
-  return { now, config, limits, periods, weeks: Object.values(weeks).sort((a, b) => a.from - b.from), waiting: readWaiting(data, titles, now) }
+  return { now, config, connected: countConnected(data, now), limits, periods, weeks: Object.values(weeks).sort((a, b) => a.from - b.from), waiting: readWaiting(data, titles, now) }
 }
 
 export function appFolders() {
@@ -97,7 +108,7 @@ export function appFolders() {
 
 // A chat can be closed in the middle of a pause or a write. This removes what it left behind.
 export function sweep(data, now) {
-  for (const dir of [data, path.join(data, 'waiting')]) {
+  for (const dir of [data, path.join(data, 'waiting'), path.join(data, 'chats')]) {
     let names = []
     try { names = fs.readdirSync(dir) } catch {}
     for (const n of names) {
@@ -120,6 +131,7 @@ export function main(args) {
   const roots = [path.join(claude, 'projects'), ...apps.map(a => path.join(a, 'local-agent-mode-sessions'))]
   const print = cachedOnly => {
     const now = Date.now()
+    try { fs.writeFileSync(path.join(data, 'wanted'), '') } catch {} // asks chats with the mod for fresh percentages
     const { events, titles } = update({ roots, dir: path.join(data, 'stats'), now, cachedOnly })
     const config = cleanConfig(readJson(path.join(data, 'config.json')))
     const reading = cleanReading(readJson(path.join(data, 'limits.json')))

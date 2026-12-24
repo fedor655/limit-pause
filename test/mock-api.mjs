@@ -11,7 +11,7 @@ let count = 0
 http.createServer((req, res) => {
   let body = ''
   req.on('data', d => (body += d))
-  req.on('end', () => {
+  req.on('end', async () => {
     if (!req.url.startsWith('/v1/messages') || req.url.includes('count_tokens')) {
       log({ other: req.method + ' ' + req.url })
       res.writeHead(404, { 'content-type': 'application/json' })
@@ -22,6 +22,7 @@ http.createServer((req, res) => {
     const wantsTool = q.tools?.length && s.tools > steps
     const sub = JSON.stringify(q.messages[0]).includes('SUBAGENT')
     log({ request: count, model: q.model, five: s.five, seven: s.seven, steps, sub, tools: q.tools?.length ?? 0 })
+    if (s.delay) await new Promise(done => setTimeout(done, s.delay))
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'request-id': 'req_mock_' + count,

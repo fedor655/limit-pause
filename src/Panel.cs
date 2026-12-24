@@ -1,7 +1,7 @@
 // The Limit Pause window: shows limits and spending, saves the pause settings.
 // It does not stop anything itself. Chats are held by the mod inside Claude Code, so the window can be closed.
 // The data comes from collect.mjs. To check the looks: --view data.json --shot picture.png [light|dark] [en|ru]
-// plus what to show: --tab period, --history weeks, --back weeks ago, --bar column number.
+// plus what to show: --tab period, --history weeks, --back weeks ago, --bar column number, --speed limit, --hour column number.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -19,6 +19,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -27,7 +28,7 @@ using System.Windows.Threading;
 
 [assembly: AssemblyTitle("Limit Pause")]
 [assembly: AssemblyProduct("Limit Pause")]
-[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 class LimitRow
@@ -38,6 +39,8 @@ class LimitRow
     public ColumnDefinition Mine, Other, Free;
     public Slider Limit;
     public CheckBox On;
+    public RadioButton Pick;       // its row in the speed card, chooses the limit for the charts
+    public TextBlock Rate, Ahead;
     public double? Now;    // how much is used now
     public double? Until;  // when the limit resets
     public double? Speed;  // percent per hour
@@ -71,9 +74,12 @@ class Panel
     readonly Dictionary<string, RadioButton> tabs = new Dictionary<string, RadioButton>();
     readonly DispatcherTimer saveSoon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
     Dictionary<string, object> view;
-    bool isLoading = true, isBusy, hasConfig;
+    bool isLoading = true, isBusy, hasConfig, isPaceOld, isHistoryOld;
+    DateTime paceAt, historyAt; // when the charts were drawn
     int shift;                  // how many weeks back the history shows
-    string picked, pickedName;  // the chosen column: "day:start" or "week:start"
+    string picked, pickedName;  // the chosen column: "day:start", "week:start" or "pace:limit"
+    double pickedAt;            // the middle of a chosen column of the speed charts, which move with time
+    Dictionary<string, object> pickedStats;
 
     TElement Find<TElement>(string name) where TElement : class { return (TElement)window.FindName(name); }
 
@@ -97,10 +103,13 @@ class Panel
         tabs["today"] = Find<RadioButton>("TabToday");
         tabs["seven_day"] = Find<RadioButton>("TabWeek");
         tabs["month"] = Find<RadioButton>("TabMonth");
-        foreach (var t in tabs.Values) t.Checked += delegate { picked = null; if (view != null) ShowHistory(); ShowPeriod(); };
+        foreach (var t in tabs.Values) t.Checked += delegate { picked = null; if (view != null) ShowHistory(); ShowPace(); ShowPeriod(); };
         foreach (string name in new[] { "TabDays", "TabWeeks" }) Find<RadioButton>(name).Checked += delegate { if (view != null) ShowHistory(); };
         Find<Button>("Earlier").Click += delegate { shift++; ShowHistory(); };
         Find<Button>("Later").Click += delegate { shift--; ShowHistory(); };
+        Find<Canvas>("Pace").SizeChanged += delegate { ShowPace(); };
+        Find<Canvas>("Pace").MouseLeave += delegate { if (isPaceOld) ShowPace(); };
+        Find<Grid>("Bars").MouseLeave += delegate { if (isHistoryOld) ShowHistory(); };
         OnToggle(Find<CheckBox>("On"), delegate { });
         saveSoon.Tick += delegate { saveSoon.Stop(); Save(); };
         window.MaxHeight = SystemParameters.WorkArea.Height;
@@ -114,12 +123,14 @@ class Panel
             "S_Switch", T("Pause is on", "Пауза включена"),
             "S_Limits", T("Account limits", "Лимиты аккаунта"),
             "S_History", T("How the weekly limit was spent", "Как тратился недельный лимит"),
-            "S_Speed", T("Current speed", "Скорость расхода"),
+            "S_Speed", T("Speed", "Скорость расхода"),
             "S_ByDay", T("By day", "По дням"), "S_ByWeek", T("By week", "По неделям"),
             "S_Earlier", T("One week earlier", "Неделей раньше"), "S_Later", T("One week later", "Неделей позже"),
             "S_Five", T("5 hours", "5 часов"), "S_Today", T("Today", "Сегодня"), "S_Week", T("Week", "Неделя"), "S_Month", T("30 days", "30 дней"),
-            "S_Messages", T("messages from you", "твоих сообщений"), "S_Requests", T("requests to Claude", "запросов к Claude"),
-            "S_Tokens", T("tokens", "токенов"), "S_Prices", T("at API prices", "по ценам API")
+            "S_Messages", T("messages", "сообщений"), "S_MessagesNote", T("Messages that you sent.", "Сообщения, которые отправил ты."),
+            "S_Requests", T("requests", "запросов"), "S_RequestsNote", T("Requests to Claude. Each step of its work is a separate request.", "Запросы к Claude. Каждый шаг его работы — отдельный запрос."),
+            "S_Tokens", T("tokens", "токенов"),
+            "S_Prices", T("at API prices", "по ценам API"), "S_PricesNote", T("What this would cost at API prices. Your subscription is not charged for it.", "Столько это стоило бы по ценам API. С подписки эти деньги не списываются.")
         };
         for (int i = 0; i < texts.Length; i += 2) window.Resources[texts[i]] = texts[i + 1];
     }
@@ -148,6 +159,27 @@ class Panel
         OnToggle(r.On, delegate { ShowThreshold(r); });
         rows.Add(r);
         Find<StackPanel>("Limits").Children.Add(root);
+        AddSpeed(r);
+    }
+
+    void AddSpeed(LimitRow r)
+    {
+        var line = new Grid();
+        foreach (double width in new[] { 1.0, 1.05, 1.6 }) line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width, GridUnitType.Star) });
+        var name = new TextBlock { Text = r.Name };
+        r.Rate = new TextBlock();
+        r.Ahead = Note("");
+        r.Ahead.TextWrapping = TextWrapping.NoWrap;
+        r.Ahead.TextAlignment = TextAlignment.Right;
+        name.SetResourceReference(TextBlock.ForegroundProperty, "Ink");
+        Grid.SetColumn(r.Rate, 1);
+        Grid.SetColumn(r.Ahead, 2);
+        line.Children.Add(name); line.Children.Add(r.Rate); line.Children.Add(r.Ahead);
+        r.Pick = new RadioButton { GroupName = "Speed", Style = (Style)window.Resources["Tab"], Padding = new Thickness(12, 3, 12, 3), Content = line, IsChecked = rows.Count == 1 };
+        r.Pick.Checked += delegate { ShowPace(); };
+        r.Pick.ToolTip = T("The 5-hour speed is measured over the last hour, the weekly ones over the last day. On the right is when your threshold is reached at this speed.\nClick to see the charts for this limit.",
+            "Скорость за 5 часов считается по последнему часу, за неделю — по последним суткам. Справа — когда при такой скорости будет достигнут твой порог.\nНажми, чтобы увидеть графики этого лимита.");
+        Find<StackPanel>("Speeds").Children.Add(r.Pick);
     }
 
     // Checked and Unchecked rather than Click: that way the mouse, the keyboard and accessibility tools all work.
@@ -188,8 +220,8 @@ class Panel
     {
         bool light = theme == "light" || theme == null && IsSystemLight();
         var colors = light
-            ? new[] { "Bg", "#F5F4F0", "Card", "#FFFFFF", "Ink", "#23211E", "Muted", "#6A665E", "Track", "#E6E3DB", "Mine", "#C65D3B", "Other", "#8F9BA8", "Good", "#2E7D5B", "Dot", "#FFFFFF", "Warm", "#FBE9C8", "Hover", "#F1EFE9", "Line", "#D8D4CA", "Alert", "#A04A00" }
-            : new[] { "Bg", "#1C1B1A", "Card", "#282624", "Ink", "#F1EEE8", "Muted", "#ACA79D", "Track", "#3D3A37", "Mine", "#E07B57", "Other", "#7F8C9A", "Good", "#3F9A72", "Dot", "#FFFFFF", "Warm", "#4A3A1C", "Hover", "#322F2D", "Line", "#4A4642", "Alert", "#F0B454" };
+            ? new[] { "Bg", "#F5F4F0", "Card", "#FFFFFF", "Ink", "#23211E", "Muted", "#6A665E", "Track", "#E6E3DB", "Mine", "#C65D3B", "Other", "#8F9BA8", "Change", "#7A5CC0", "Good", "#2E7D5B", "Dot", "#FFFFFF", "Warm", "#FBE9C8", "Hover", "#F1EFE9", "Line", "#D8D4CA", "Alert", "#A04A00" }
+            : new[] { "Bg", "#1C1B1A", "Card", "#282624", "Ink", "#F1EEE8", "Muted", "#ACA79D", "Track", "#3D3A37", "Mine", "#E07B57", "Other", "#7F8C9A", "Change", "#A98BE0", "Good", "#3F9A72", "Dot", "#FFFFFF", "Warm", "#4A3A1C", "Hover", "#322F2D", "Line", "#4A4642", "Alert", "#F0B454" };
         for (int i = 0; i < colors.Length; i += 2)
         {
             var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i + 1]));
@@ -316,8 +348,12 @@ class Panel
         }
         ShowState();
         ShowSpeed();
+        // Redrawing a chart closes the tooltip on it, so a chart under the mouse waits for the mouse to leave, up to a minute.
+        isPaceOld = isHistoryOld = true;
+        var patience = TimeSpan.FromMinutes(1);
+        if (!Find<Canvas>("Pace").IsMouseOver || DateTime.Now - paceAt > patience) ShowPace();
+        if (!Find<Grid>("Bars").IsMouseOver || DateTime.Now - historyAt > patience) ShowHistory();
         ShowWaiting();
-        ShowHistory();
         ShowPeriod();
         Find<TextBlock>("Foot").Text = newest > 0
             ? NumOr(Get(view, "connected"), 0) == 0 ? T("Percentages are as of " + Moment(newest) + ".", "Проценты получены " + When(newest) + ".")
@@ -355,41 +391,180 @@ class Panel
             : T("Any chat stops at the threshold you set and resumes by itself after the reset.", "Любой чат остановится на выбранном пороге и сам продолжит после сброса лимита.");
     }
 
+    // --- Speed ---
+
     void ShowSpeed()
     {
-        var box = Find<Grid>("Speed");
-        box.Children.Clear();
-        box.ColumnDefinitions.Clear();
-        box.RowDefinitions.Clear();
-        foreach (double width in new[] { 1.0, 1.05, 1.6 }) box.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width, GridUnitType.Star) });
         foreach (var r in rows)
         {
-            if (r.Root.Visibility != Visibility.Visible) continue;
             bool isWeek = r.Key != "five_hour";
             double limit = r.On.IsChecked == true ? r.Limit.Value : 100, used = r.Now ?? 0, speed = r.Speed ?? 0;
-            string rate = !r.Speed.HasValue ? T("no fresh data", "нет свежих данных") : About(isWeek ? speed * 24 : speed) + (isWeek ? T(" a day", " в день") : T(" an hour", " в час"));
             string ahead = "";
             if (r.Speed.HasValue && r.Until.HasValue)
             {
                 double at = speed > 0.02 ? r.At + (limit - used) / speed * 3600e3 : double.MaxValue;
                 ahead = used >= limit ? T("threshold reached", "порог достигнут") : at >= r.Until.Value ? T("lasts until the reset", "до сброса хватит") : (int)limit + "% " + Ahead(at);
             }
-            int row = box.RowDefinitions.Count;
-            box.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            var texts = new[] { new TextBlock { Text = r.Name }, new TextBlock { Text = rate }, Note(ahead) };
-            for (int i = 0; i < texts.Length; i++)
-            {
-                texts[i].Margin = new Thickness(0, 3, 0, 3);
-                texts[i].TextWrapping = TextWrapping.NoWrap;
-                if (i == 2) texts[i].TextAlignment = TextAlignment.Right;
-                Grid.SetRow(texts[i], row);
-                Grid.SetColumn(texts[i], i);
-                box.Children.Add(texts[i]);
-            }
-            if (!r.Speed.HasValue) { Grid.SetColumnSpan(texts[1], 2); texts[1].SetResourceReference(TextBlock.ForegroundProperty, "Muted"); }
+            r.Rate.Text = !r.Speed.HasValue ? T("no fresh data", "нет свежих данных") : About(isWeek ? speed * 24 : speed) + (isWeek ? T(" a day", " в день") : T(" an hour", " в час"));
+            r.Rate.SetResourceReference(TextBlock.ForegroundProperty, r.Speed.HasValue ? "Ink" : "Muted");
+            Grid.SetColumnSpan(r.Rate, r.Speed.HasValue ? 1 : 2);
+            r.Ahead.Text = ahead;
+            AutomationProperties.SetName(r.Pick, r.Name + ": " + r.Rate.Text + (ahead == "" ? "" : ", " + ahead));
+            r.Pick.Visibility = r.Root.Visibility;
+            if (r.Pick.Visibility != Visibility.Visible && r.Pick.IsChecked == true) rows[0].Pick.IsChecked = true;
         }
-        box.ToolTip = T("The 5-hour speed is measured over the last hour, the weekly ones over the last day. On the right is when your threshold is reached at this speed.",
-            "Скорость за 5 часов считается по последнему часу, за неделю — по последним суткам. Справа — когда при такой скорости будет достигнут твой порог.");
+    }
+
+    // Two charts on one time axis: how much was spent in each hour or day, and how that differs from the one before.
+    void ShowPace()
+    {
+        const double Left = 44, Top = 26, Tall = 80, Floor = Top + Tall, Half = 27, Zero = Floor + 35 + Half, End = Zero + Half;
+        isPaceOld = false;
+        paceAt = DateTime.Now;
+        var box = Find<Canvas>("Pace");
+        int focused = box.Children.IndexOf(Keyboard.FocusedElement as UIElement);
+        box.Children.Clear();
+        var r = rows.Find(x => x.Pick.IsChecked == true);
+        if (view == null || r == null || box.ActualWidth < 200) return;
+        bool isWeek = r.Key != "five_hour";
+        var limit = Obj(Get(Obj(Get(view, "limits")), r.Key));
+        var bars = List(Get(limit, "bars"));
+        if (bars.Count == 0)
+        {
+            Put(box, Note(isWeek ? T("The charts appear after a day of readings.", "Графики появятся, когда накопятся сутки замеров.") : T("The charts appear after an hour of readings.", "Графики появятся, когда накопится час замеров.")), 0, 0);
+            return;
+        }
+        int count = isWeek ? 14 : 24;
+        double size = NumOr(Get(limit, "size"), 0), slot = (box.ActualWidth - Left) / count, wide = Math.Min(20, Math.Round(slot * 0.7));
+        double most = 0, sharpest = 0;
+        foreach (object o in bars)
+        {
+            most = Math.Max(most, Total(Obj(o)));
+            sharpest = Math.Max(sharpest, Math.Abs(NumOr(Get(Obj(o), "change"), 0)));
+        }
+        double step = RoundUp(most / 3), top = Math.Max(1, Math.Ceiling(most / step)) * step, bound = RoundUp(Math.Max(sharpest, top / 5));
+
+        // The columns to point at and click go first, so that everything else is drawn above them.
+        for (int i = 0; i < bars.Count; i++)
+        {
+            var d = Obj(bars[i]);
+            double from = NumOr(Get(d, "from"), 0), to = NumOr(Get(d, "to"), 0), middle = (from + to) / 2;
+            string name = Period(from, to, isWeek);
+            var column = new Button { Width = slot, Height = End - Top + 8, Style = (Style)window.Resources["Flat"], Padding = new Thickness(0), ToolTip = About(d, name, isWeek) };
+            ToolTipService.SetInitialShowDelay(column, 100);
+            ToolTipService.SetShowDuration(column, 60000);
+            AutomationProperties.SetName(column, About(d, name, isWeek));
+            if (picked == "pace:" + r.Key && from <= pickedAt && pickedAt < to) column.SetResourceReference(Control.BackgroundProperty, "Track");
+            column.Click += delegate { pickedAt = middle; Pick("pace:" + r.Key, name, Obj(Get(d, "stats"))); };
+            Put(box, column, Left + (count - bars.Count + i) * slot, Top - 4);
+            if (i == focused) column.Focus();
+        }
+
+        Put(box, Small(isWeek ? T("Speed: percent spent per day", "Скорость: сколько процентов уходило за сутки") : T("Speed: percent spent per hour", "Скорость: сколько процентов уходило за час")), 0, 0);
+        Put(box, Small(isWeek ? T("Acceleration: change from the day before", "Ускорение: разница с предыдущими сутками") : T("Acceleration: change from the hour before", "Ускорение: разница с предыдущим часом")), 0, Floor + 9);
+        for (double v = step; v <= top * 1.001; v += step) Mark(box, Floor - v / top * Tall, Percent(v), Left);
+        Mark(box, Zero - Half, "+" + Percent(bound), Left);
+        Mark(box, Zero + Half, "−" + Percent(bound), Left);
+
+        for (int i = 0; i < bars.Count; i++)
+        {
+            var d = Obj(bars[i]);
+            double x = Left + (count - bars.Count + i) * slot + (slot - wide) / 2;
+            double mine = NumOr(Get(d, "local"), 0) / top * Tall, others = NumOr(Get(d, "others"), 0) / top * Tall, change = NumOr(Get(d, "change"), 0) / bound * Half;
+            Fill(box, "Mine", x, Floor - mine, wide, mine, others < 1 ? 2 : 0, 0);
+            Fill(box, "Other", x, Floor - mine - others, wide, others, 2, 0).Opacity = Is(d, "isRough") ? 0.5 : 1;
+            Fill(box, "Change", x, change > 0 ? Zero - change : Zero, wide, Math.Abs(change), change > 0 ? 2 : 0, change > 0 ? 0 : 2);
+        }
+        Fill(box, "Line", Left, Floor, box.ActualWidth - Left, 1, 0, 0);
+        Fill(box, "Line", Left, Zero, box.ActualWidth - Left, 1, 0, 0);
+
+        // Times under the charts. The right end is the last reading.
+        double end = NumOr(Get(Obj(bars[bars.Count - 1]), "to"), 0), scale = (box.ActualWidth - Left) / (count * size);
+        var now = Small(r.Speed.HasValue ? T("now", "сейчас") : When(end));
+        now.Width = 160;
+        now.TextAlignment = TextAlignment.Right;
+        Put(box, now, box.ActualWidth - 160, End + 3);
+        double free = box.ActualWidth - (r.Speed.HasValue ? 70 : 150);
+        var last = Local(end);
+        for (var t = isWeek ? last.Date.AddHours(12) : last.Date.AddHours(last.Hour / 6 * 6); ; t = isWeek ? t.AddDays(-3) : t.AddHours(-6))
+        {
+            double x = box.ActualWidth - (last - t).TotalMilliseconds * scale;
+            if (x < Left + 10) break;
+            if (x > free) continue;
+            var text = Small(isWeek ? isRussian ? t.ToString("ddd d", Culture).ToLower(Culture) : t.ToString("ddd d", Culture) : Time(t));
+            text.Width = 60;
+            text.TextAlignment = TextAlignment.Center;
+            Put(box, text, x - 30, End + 3);
+        }
+    }
+
+    static double Total(Dictionary<string, object> bar) { return NumOr(Get(bar, "local"), 0) + NumOr(Get(bar, "others"), 0); }
+
+    // The next round number for an axis.
+    static double RoundUp(double n)
+    {
+        foreach (double v in new[] { 1.0, 2, 3, 5, 8, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 120, 150, 200, 300, 500 }) if (v >= n) return v;
+        return Math.Ceiling(n / 1000) * 1000;
+    }
+
+    static string Period(double from, double to, bool isLong)
+    {
+        DateTime a = Local(from), b = Local(to), today = DateTime.Now.Date;
+        string date = T("MMM d", "d.MM");
+        if (isLong) return a.ToString(date, Culture) + " " + Time(a) + " – " + b.ToString(date, Culture) + " " + Time(b);
+        string day = a.Date == today ? T("today", "сегодня") : a.Date == today.AddDays(-1) ? T("yesterday", "вчера") : a.ToString(date, Culture);
+        return day + " " + Time(a) + "–" + Time(b);
+    }
+
+    static string About(Dictionary<string, object> bar, string name, bool isWeek)
+    {
+        double total = Total(bar);
+        double? mine = Num(Get(bar, "local")), change = Num(Get(bar, "change"));
+        string text = name + "\n" + T("Speed ", "Скорость ") + About(total) + (isWeek ? T(" a day", " в день") : T(" an hour", " в час"));
+        if (mine.HasValue && total >= 0.5) text += ": " + T("this PC ", "этот компьютер ") + About(mine.Value) + ", " + T("other devices ", "другие устройства ") + About(Math.Round(total) - Math.Round(mine.Value));
+        if (change.HasValue)
+        {
+            double n = Math.Round(total) - Math.Round(total - change.Value);
+            text += "\n" + T("Acceleration ", "Ускорение ") + (n > 0 ? "+" : n < 0 ? "−" : "") + Whole(Math.Abs(n)) + ": "
+                + (n == 0 ? T("the same as ", "так же, как ") : n > 0 ? T("faster than ", "быстрее, чем ") : T("slower than ", "медленнее, чем "))
+                + (isWeek ? T("the day before", "сутками раньше") : T("the hour before", "часом раньше"));
+        }
+        if (Is(bar, "isRough")) text += "\n" + T("There were hardly any readings, so what other devices spent is spread evenly.", "Замеров почти не было, поэтому расход других устройств разложен поровну.");
+        return text;
+    }
+
+    static TextBlock Small(string text)
+    {
+        var t = Note(text);
+        t.TextWrapping = TextWrapping.NoWrap;
+        t.FontSize = 12;
+        return t;
+    }
+
+    static void Put(Canvas box, FrameworkElement e, double x, double y)
+    {
+        Canvas.SetLeft(e, x);
+        Canvas.SetTop(e, y);
+        if (!(e is Button)) e.IsHitTestVisible = false;
+        box.Children.Add(e);
+    }
+
+    static Border Fill(Canvas box, string brush, double x, double y, double width, double height, double above, double below)
+    {
+        var b = new Border { Width = width, Height = Math.Max(0, height), CornerRadius = new CornerRadius(above, above, below, below) };
+        b.SetResourceReference(Border.BackgroundProperty, brush);
+        Put(box, b, x, y);
+        return b;
+    }
+
+    // A line across a chart with its value on the left.
+    static void Mark(Canvas box, double y, string text, double left)
+    {
+        Fill(box, "Track", left, y, box.ActualWidth - left, 1, 0, 0);
+        var t = Small(text);
+        t.Width = left - 8;
+        t.TextAlignment = TextAlignment.Right;
+        Put(box, t, 0, y - 8);
     }
 
     void ShowWaiting()
@@ -415,9 +590,12 @@ class Panel
 
     void ShowHistory()
     {
+        isHistoryOld = false;
+        historyAt = DateTime.Now;
         var weeks = List(Get(view, "weeks"));
         bool byWeeks = Find<RadioButton>("TabWeeks").IsChecked == true;
         var box = Find<Grid>("Bars");
+        int focused = box.Children.IndexOf(Keyboard.FocusedElement as UIElement);
         box.Children.Clear();
         box.ColumnDefinitions.Clear();
         var arrows = byWeeks || weeks.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -472,13 +650,18 @@ class Panel
                 AddBar(box, label, name + part, "day:" + from, d, max, Is(d, "isFuture"));
             }
             var resets = List(Get(w, "resets"));
-            if (resets.Count > 0) note.Add(T("The limit was reset early, " + When(NumOr(resets[0], 0)) + ", so the week can add up to more than 100%.", "Лимит обнулился раньше срока " + When(NumOr(resets[0], 0)) + ", поэтому сумма за неделю может быть больше 100%."));
+            if (resets.Count > 0)
+            {
+                string day = Local(NumOr(resets[0], 0)).ToString(T("MMM d", "d.MM"), Culture);
+                note.Add(T("The limit was reset early on " + day + ", so the week can add up to more than 100%.", "Лимит " + day + " обнулился раньше срока, поэтому сумма за неделю может быть больше 100%."));
+            }
             double? lastAt = Num(Get(w, "lastAt"));
             if (lastAt.HasValue) note.Add(T("There were no readings after " + Moment(lastAt.Value) + ", other devices may have spent more.", "После " + When(lastAt.Value) + " замеров не было, другие устройства могли потратить больше."));
             if (isRough) note.Add(T("Pale: hardly any readings, so what other devices spent is spread evenly over those days.", "Бледным: замеров почти не было, расход других устройств разложен по дням поровну."));
         }
-        if (weeks.Count > 0 && note.Count < 2) note.Add(T("Click a bar to see the details on the right.", "Нажми на столбик, чтобы увидеть подробности справа."));
+        if (weeks.Count > 0 && note.Count < 2) note.Add(T("Click a bar in any chart to see the details on the right.", "Нажми на столбик на любом графике, чтобы увидеть подробности справа."));
         Find<TextBlock>("HistoryNote").Text = string.Join(" ", note.ToArray());
+        if (focused >= 0 && focused < box.Children.Count) box.Children[focused].Focus();
     }
 
     void AddBar(Grid box, string label, string name, string key, Dictionary<string, object> d, double max, bool isFuture)
@@ -522,20 +705,23 @@ class Panel
         return b;
     }
 
-    // A column was chosen: the right side shows what this PC spent in that day or week.
-    void Pick(string key, string name)
+    // A column was chosen: the card with this PC's spending shows that hour, day or week.
+    void Pick(string key, string name, Dictionary<string, object> stats = null)
     {
         picked = key;
         pickedName = name;
+        pickedStats = stats;
         foreach (var t in tabs.Values) t.IsChecked = false;
         var weeks = List(Get(view, "weeks"));
         for (int i = 0; i < weeks.Count; i++) if (key == "week:" + NumOr(Get(Obj(weeks[i]), "from"), 0)) shift = weeks.Count - 1 - i;
         ShowHistory();
+        ShowPace();
         ShowPeriod();
     }
 
     Dictionary<string, object> PickedStats()
     {
+        if (pickedStats != null) return pickedStats;
         foreach (object o in List(Get(view, "weeks")))
         {
             var w = Obj(o);
@@ -560,9 +746,8 @@ class Panel
         Find<TextBlock>("Messages").Text = ready ? Count(NumOr(Get(p, "messages"), 0)) : "…";
         Find<TextBlock>("Requests").Text = ready ? Count(NumOr(Get(p, "requests"), 0)) : "…";
         Find<TextBlock>("Tokens").Text = ready ? Count(all) : "…";
-        Find<TextBlock>("TokensNote").Text = ready && all > 0 ? T("tokens, " + Count(output) + " in replies", "токенов, ответы: " + Count(output)) : T("tokens", "токенов");
+        Find<StackPanel>("TokensBox").ToolTip = T("Tokens: everything Claude read and wrote. Replies: ", "Токены: всё, что Claude прочитал и написал. В ответах: ") + Count(output) + ".";
         Find<TextBlock>("Cost").Text = ready ? Money(NumOr(Get(p, "cost"), 0)) : "…";
-        Find<TextBlock>("Cost").ToolTip = T("What this would cost at API prices. Your subscription is not charged for it.", "Столько это стоило бы по ценам API. С подписки эти деньги не списываются.");
         var box = Find<StackPanel>("Chats");
         box.Children.Clear();
         var chats = List(Get(p, "chats"));
@@ -570,7 +755,7 @@ class Panel
         if (chats.Count == 0) { box.Children.Add(Note(T("No requests from this PC in this period.", "За это время запросов с этого компьютера не было."))); return; }
         double max = 0;
         foreach (object c in chats) max = Math.Max(max, NumOr(Get(Obj(c), "cost"), 0));
-        foreach (object c in chats) box.Children.Add(ChatRow(Obj(c), max));
+        foreach (object c in chats) if (box.Children.Count < 5) box.Children.Add(ChatRow(Obj(c), max));
     }
 
     static TextBlock Note(string text)
@@ -584,7 +769,7 @@ class Panel
     {
         double value = NumOr(Get(c, "cost"), 0);
         int n = (int)NumOr(Get(c, "requests"), 0);
-        var row = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+        var row = new Grid { Margin = new Thickness(0, 2, 0, 3) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(112) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
@@ -745,6 +930,8 @@ class Panel
             if (options.ContainsKey("--back")) panel.shift = int.Parse(options["--back"]);
             panel.Apply(data);
             if (options.ContainsKey("--history")) panel.Find<RadioButton>("TabWeeks").IsChecked = true;
+            if (options.ContainsKey("--speed")) panel.rows.Find(r => r.Key == options["--speed"]).Pick.IsChecked = true;
+            if (options.ContainsKey("--hour")) ((Button)panel.Find<Canvas>("Pace").Children[int.Parse(options["--hour"])]).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             if (options.ContainsKey("--bar")) ((Button)panel.Find<Grid>("Bars").Children[int.Parse(options["--bar"])]).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             panel.window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, (Action)delegate { panel.Shot(options["--shot"]); app.Shutdown(); });
         };

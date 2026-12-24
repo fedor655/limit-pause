@@ -165,6 +165,14 @@ test('readings that jump by one percent do not spoil the price of a percent', ()
   const found = S.segments([{ t: from + 60e3, model: 'm', value: 20 }], [...before, ...idle, ...after], 'five_hour')
   assert.deepEqual(found.map(s => [s.from, s.growth]), [[from, 10]])
 })
+test('a new 5-hour window that is already above the old one is not taken for the old one', () => {
+  const from = Date.parse('2026-11-20T10:00:00Z'), begin = from + 3 * H
+  const a = work({ from, steps: 10, percentPrice: 2 }), b = work({ from: begin, steps: 25, percentPrice: 2 })
+  const after = b.samples.filter(s => s.t >= begin + 1.9 * H), price = samples => S.calibrate([...a.events, ...b.events], samples, 'five_hour').prices['claude-opus-5-6']
+  assert.ok(after[0].five_hour > a.samples.at(-1).five_hour)
+  near(price([...a.samples, ...after.map(s => ({ ...s, begins: { five_hour: begin } }))]), 2, 0.12, 'the start of the window is known')
+  near(price([...a.samples, ...after]), 2, 0.12, 'it is not known, so growth over a long gap does not count')
+})
 test('a promotion: a price measured before it still works during it', () => {
   const before = work({ from: Date.parse('2026-12-10T10:00:00Z'), steps: 40, percentPrice: 2 })
   const during = work({ from: Date.parse('2026-12-23T10:00:00Z'), steps: 10, percentPrice: 4 }) // the same money is half as many percent
@@ -229,18 +237,64 @@ test('after an early reset the current share counts from it', () => {
   assert.equal(S.localShare(list, samples.slice(0, 2), 'seven_day', from, T), 43)
 })
 
+// --- Speed ---
+
+const pace = (samples, more = {}) => S.pace({ list: [], samples, w: 'five_hour', anchor: T + DAY, now: samples.at(-1).t, ...more })
+const every = (minutes, from, to, value, w = 'five_hour') => { const out = []; for (let t = from; t <= to; t += minutes * 60e3) out.push({ t, [w]: value((t - from) / H) }); return out }
+const totals = p => p.bars.map(b => Math.round((b.local ?? 0) + b.others))
+
 test('speed: an hour for the 5-hour limit, a day for the weekly ones', () => {
-  const from = T - 4 * H
-  const five = [{ t: T - 3 * H, five_hour: 10 }, { t: T - 90 * 60e3, five_hour: 20 }, { t: T - 30 * 60e3, five_hour: 32 }]
-  near(S.speed(five, 'five_hour', from, T, 38, T), 12, 0.001, '26% an hour ago, 38% now')
-  near(S.speed([], 'five_hour', T - 30 * 60e3, T, 6, T), 12, 0.001, 'half an hour into a new window')
-  assert.equal(S.speed([], 'five_hour', T - 5 * 60e3, T, 1, T), null, 'five minutes are too few')
-  assert.equal(S.speed(five, 'five_hour', from, T + H, 38, T), null, 'an hour without readings: the speed is unknown')
-  assert.equal(S.speed(five, 'five_hour', from, T, 32, T) >= 0, true)
-  const week = [{ t: T - 30 * H, seven_day: 40 }, { t: T - 24 * H, seven_day: 44 }, { t: T - 2 * H, seven_day: 54 }]
-  near(S.speed(week, 'seven_day', T - 3 * DAY, T, 56, T) * 24, 12, 0.001, 'percent a day')
-  const early = [{ t: T - 10 * H, seven_day: 98 }, { t: T - 9 * H, seven_day: 0 }, { t: T - 4 * H, seven_day: 10 }]
-  near(S.speed(early, 'seven_day', T - 3 * DAY, T, 15, T), 1.5, 0.001, 'after an early reset only the new count matters')
+  const five = [{ t: T - 3 * H, five_hour: 10 }, { t: T - 90 * 60e3, five_hour: 20 }, { t: T - 30 * 60e3, five_hour: 32 }, { t: T, five_hour: 38 }]
+  near(pace(five).speed, 12, 0.001, '26% an hour ago, 38% now')
+  assert.equal(pace(five, { now: T + H }).speed, null, 'an hour without readings: the speed is unknown')
+  const fresh = five.concat({ t: T + 10 * 60e3, five_hour: 37 })
+  near(pace(fresh).speed, 10, 0.001, 'a percent less is rounding, not a reset')
+  const early = ago => pace([{ t: T, five_hour: 6, begins: { five_hour: T - ago * 60e3 } }]).speed
+  near(early(30), 12, 0.001, 'half an hour into the very first window')
+  assert.equal(early(5), null, 'five minutes are too few')
+  const week = [{ t: T - 30 * H, seven_day: 40 }, { t: T - 24 * H, seven_day: 44 }, { t: T - 2 * H, seven_day: 54 }, { t: T, seven_day: 56 }]
+  near(pace(week, { w: 'seven_day' }).speed * 24, 12, 0.001, 'percent a day')
+  assert.deepEqual(pace([{ t: T, seven_day: 5 }]), { size: H, bars: [], speed: null }, 'nothing is known about this limit')
+})
+test('speed charts: 24 hours or 14 days, with the change from the one before', () => {
+  // 2% an hour, then 10% an hour for the last three hours, with a reset five hours ago
+  const from = T - 40 * H, at = h => (h < 35 ? (h % 5) * 2 : h < 37 ? (h - 35) * 2 : 4 + (h - 37) * 10)
+  const p = pace(every(5, from, T, at))
+  assert.equal(p.bars.length, 24)
+  assert.equal(p.bars.at(-1).to, T)
+  assert.deepEqual(totals(p).slice(-6), [2, 2, 2, 10, 10, 10], 'resets do not show up as drops')
+  assert.deepEqual(p.bars.map(b => Math.round(b.change) || 0).slice(-6), [0, 0, 0, 8, 0, 0])
+  assert.ok(p.bars.every(b => b.change !== null && !b.isRough))
+  const days = pace(every(60, T - 16 * DAY, T, h => h / 24 * 5, 'seven_day'), { w: 'seven_day' })
+  assert.deepEqual(totals(days), Array(14).fill(5))
+  const short = pace(every(10, T - 3.5 * H, T, h => h * 4))
+  assert.deepEqual(totals(short), [4, 4, 4], 'only hours that were fully seen')
+  assert.deepEqual(short.bars.map(b => b.change === null), [true, false, false])
+})
+test('speed charts: this PC and other devices', () => {
+  const samples = every(5, T - 5 * H, T, h => h * 10), list = [{ t: T - 2.5 * H, percent: 4 }, { t: T - 1.5 * H, percent: 25 }]
+  assert.deepEqual(pace(samples, { list }).bars.slice(-3).map(b => [Math.round(b.local), Math.round(b.others)]), [[4, 6], [10, 0], [0, 10]], 'an estimate never exceeds what the account reported')
+  assert.equal(pace(samples, { list: null }).bars[0].local, null, 'no calibration, no split')
+  // Six hours without readings: this PC's requests stay where they were, the rest is spread evenly and marked
+  const gap = pace([{ t: T - 7 * H, five_hour: 0 }, { t: T - 6 * H, five_hour: 0 }, { t: T, five_hour: 32 }], { list: [{ t: T - 90 * 60e3, percent: 20 }] })
+  assert.deepEqual(gap.bars.map(b => [Math.round(b.local), Math.round(b.others)]), [[0, 0], [0, 2], [0, 2], [0, 2], [0, 2], [20, 2], [0, 2]])
+  assert.deepEqual(gap.bars.map(b => b.isRough), [false, true, true, true, true, true, true])
+})
+test('speed charts: the end of a window that nobody saw', () => {
+  // The app was closed for 6 hours. The 5-hour limit was reset meanwhile, but the weekly one shows what was spent.
+  const both = every(15, T - 20 * H, T - 6 * H, h => (h % 5) * 7).map(s => ({ ...s, seven_day: Math.round((s.t - T + 20 * H) / H) }))
+  near(S.perWeekly(both), 7, 0.1, 'the 5-hour percent in one weekly percent')
+  const begins = { five_hour: T - H }, seen = [...both, { t: T, five_hour: 7, seven_day: both.at(-1).seven_day + 7, begins }]
+  const p = pace(seen)
+  assert.equal(totals(p).at(-1), 7, 'the new window starts from zero, an hour ago')
+  near(totals(p).slice(-6, -1).reduce((a, n) => a + n, 0), 35, 0.08, 'seven weekly percent, less one for rounding and what was seen')
+  assert.ok(p.bars.slice(-6, -1).every(b => b.isRough))
+  const quiet = pace([...both, { t: T, five_hour: 7, seven_day: both.at(-1).seven_day + 1, begins }])
+  assert.deepEqual(totals(quiet).slice(-6), [0, 0, 0, 0, 0, 7], 'one weekly percent may be rounding, nothing is invented')
+  assert.equal(S.perWeekly(both.slice(0, 8)), 0, 'too few readings to compare the limits')
+  // The weekly limit: a planned reset during a long gap
+  const week = [{ t: T - 5 * DAY, seven_day: 98 }, { t: T, seven_day: 9 }]
+  assert.deepEqual(totals(pace(week, { w: 'seven_day', anchor: T + 4 * DAY })), [0, 0, 3, 3, 3])
 })
 
 // --- The guard hook in settings.json ---
@@ -277,6 +331,29 @@ test('settings.json: formatting is kept, a broken file is left alone', () => {
 
 // --- What the window gets ---
 
+test('readings saved at the same moment are joined, and all learn when their window started', () => {
+  const start = T - 3 * H, r = { time: T, five_hour: { used: 33, resetsAt: start + 5 * H, time: T }, seven_day: { used: 50, resetsAt: null, time: T - H } }
+  const samples = [{ t: T - 4 * H, five_hour: 80 }, { t: T - 2 * H, five_hour: 10 }, { t: T - H, five_hour: 20, seven_day: null, begins: {} }]
+  assert.deepEqual(V.complete(samples, r), [
+    { t: T - 4 * H, begins: {}, five_hour: 80 },
+    { t: T - 2 * H, begins: { five_hour: start }, five_hour: 10 },
+    { t: T - H, begins: { five_hour: start }, five_hour: 20, seven_day: 50 },
+    { t: T, begins: { five_hour: start }, five_hour: 33 },
+  ])
+  assert.deepEqual(samples[0], { t: T - 4 * H, five_hour: 80 }, 'the originals are left alone')
+})
+test('what other devices spent does not vanish when two files save the same moment', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'same ')), reset = T + 5 * DAY, line = (t, n) => [t, 1, T + H, n, reset, null, null]
+  fs.writeFileSync(path.join(dir, 'marks.json'), JSON.stringify([line(T - 20 * H, 10), line(T - 2 * H, 30)]))
+  fs.writeFileSync(path.join(dir, 'recent.json'), JSON.stringify([[T - 2 * H, 1, 30, null]]))
+  const samples = V.readSamples(dir, []), r = { time: T, asked: 0, seven_day: { used: 30, resetsAt: reset, time: T } }
+  const list = every(6, T - 20 * H, T - 19 * H, () => 0).map((s, i) => ({ ...each, id: 'x' + i, t: s.t }))
+  const v = V.build({ data: dir, config: ON, reading: r, samples: [...samples, ...every(30, T - 15 * DAY, T - 14 * DAY, h => h, 'seven_day')], events: [...list.map(e => ({ ...e, t: e.t - 14 * DAY, id: e.id + 'b' })), ...list], titles: {}, now: T })
+  const week = v.weeks.at(-1)
+  near(week.days.reduce((a, d) => a + d.local + d.others, 0), 30, 0.001, 'the days add up to what the account reported')
+  assert.ok(week.days.reduce((a, d) => a + d.others, 0) > 15)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
 test('only chats that reported lately count as connected', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chats '))
   assert.equal(V.countConnected(dir, T), 0)
@@ -305,6 +382,7 @@ test('nothing is invented without data, and closed chats are not shown as waitin
   const v = V.build({ data: dir, config: ON, reading: reading(6, 87), samples: [], events: [e], titles: { s1: 'Chat 1' }, now })
   assert.deepEqual(v.waiting.map(w => w.title), ['Chat 1'])
   assert.equal(v.limits.five_hour.local, null, 'no calibration, no share')
+  assert.deepEqual(v.limits.five_hour.bars.map(b => b.stats.requests), [0, 0, 1], 'each bar knows what this PC did in that hour')
   assert.equal(v.limits.seven_day_fable.known, false)
   assert.equal(v.limits.seven_day_fable.isAbsent, false, 'the app was not asked yet, Fable may still turn up')
   assert.deepEqual(Object.keys(v.periods).sort(), ['five_hour', 'month', 'seven_day', 'today'])

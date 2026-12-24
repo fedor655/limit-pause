@@ -13,7 +13,7 @@ const weight = t => PROMOS.find(p => t >= p.from && t < p.to)?.weight ?? 1
 // The Fable limit is half of the weekly one: https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan
 const FABLE_PART = 0.5
 
-const HOUR = 3600e3, WEEK = LENGTH_MS.seven_day
+const HOUR = 3600e3, DAY = 24 * HOUR, WEEK = LENGTH_MS.seven_day
 const MIN_GROWTH = { five_hour: 8, seven_day: 3, seven_day_fable: 3 } // anything smaller is too coarse after rounding
 const MAIN_SHARE = 0.75 // a stretch belongs to a model that made at least this part of its cost
 const ENOUGH = 4 // with this many stretches we trust direct Fable readings over the ones derived from the weekly limit
@@ -27,13 +27,19 @@ export function charges(events, w) {
   return out
 }
 
+// A sample is a reading of the percentages: { t, five_hour, seven_day, seven_day_fable, begins }.
+// begins: when the window of each limit started, if known. A new window can already be above the old value,
+// so the percentages alone do not always show a reset.
 export function segments(list, samples, w) {
   const out = []
-  let start = null, i = 0
+  let start = null, i = 0, last = 0
   for (const s of samples) {
-    const v = s[w]
+    const v = s[w], begin = s.begins?.[w]
     if (typeof v !== 'number') continue
-    if (!start || v < start.v - RESET || s.t - start.t > LENGTH_MS[w]) { start = { t: s.t, v }; continue }
+    const isBlind = w === 'five_hour' && begin === undefined && s.t - last > HOUR // a reset could have been missed
+    last = s.t
+    if (start && begin > start.t) start = { t: begin, v: 0 }
+    if (!start || isBlind || v < start.v - RESET || s.t - start.t > LENGTH_MS[w]) { start = { t: s.t, v }; continue }
     if (v - start.v < MIN_GROWTH[w]) continue
     while (i < list.length && list[i].t < start.t) i++
     const models = {}
@@ -132,19 +138,84 @@ function countedFrom(samples, w, from, to) {
 // This PC's share of the current window.
 export const localShare = (list, samples, w, from, to) => total(list, countedFrom(samples, w, from, to), to + 1)
 
-// How fast a limit is being spent, in percent per hour: the 5-hour limit over the last hour, weekly ones over the last day.
-const SPAN = { five_hour: HOUR, seven_day: 24 * HOUR, seven_day_fable: 24 * HOUR }
+// Sums of a list sorted by time, for any interval, without walking through all of it.
+function sums(list) {
+  const upTo = [0]
+  for (const c of list) upTo.push(upTo.at(-1) + c.percent)
+  const at = t => { let a = 0, b = list.length; while (a < b) { const m = (a + b) >> 1; if (list[m].t < t) a = m + 1; else b = m } return a }
+  return (from, to) => Math.max(0, upTo[at(to)] - upTo[at(from)])
+}
+
+// How many percent of the 5-hour limit go into 1% of the weekly one: both measure the same spending.
+export function perWeekly(samples) {
+  let five = 0, week = 0, prev = null
+  for (const s of samples) {
+    if (typeof s.five_hour !== 'number' || typeof s.seven_day !== 'number') continue
+    const isSame = prev && s.t - prev.t <= HOUR && !(s.begins?.five_hour > prev.t) && s.five_hour >= prev.five_hour && s.seven_day >= prev.seven_day
+    if (isSame && s.five_hour < 100) { five += s.five_hour - prev.five_hour; week += s.seven_day - prev.seven_day }
+    prev = s
+  }
+  return week >= 10 ? five / week : 0 // fewer readings than that say nothing
+}
+
+// How much a limit grew from one reading to the next: [{ from, to, growth }].
+// If a new window started in between, nobody saw the end of the old one. What we do know about it is what this PC
+// spent and, for the 5-hour limit, how much the weekly percentage grew in the meantime.
+function steps(samples, w, spent, anchor) {
+  const out = [], ratio = w === 'five_hour' ? perWeekly(samples) : 0
+  let prev = null, week = null
+  for (const s of samples) {
+    const v = s[w], known = s.begins?.[w] ?? -Infinity
+    if (typeof s.seven_day === 'number') week = s.seven_day
+    if (typeof v !== 'number') continue
+    const isNew = prev && (known > prev.t || v < prev.v - RESET)
+    if (!prev && known < s.t && known > -Infinity) out.push({ from: known, to: s.t, growth: v })
+    if (prev && !isNew) out.push({ from: prev.t, to: s.t, growth: Math.max(0, v - prev.v) }) // a percent less is rounding
+    if (isNew) {
+      const planned = w === 'five_hour' || !anchor ? -Infinity : anchor - Math.ceil((anchor - s.t) / WEEK) * WEEK
+      const begin = Math.max(known, planned), cut = begin > prev.t ? begin : s.t
+      const grown = week === null || prev.week === null ? 0 : week < prev.week - RESET ? week : week - prev.week
+      const mine = spent(prev.t, cut) - (cut < s.t ? 0 : v)
+      // A percent less because of rounding, so that nothing is invented.
+      const unseen = Math.max(0, w === 'five_hour' ? Math.max(mine, (grown - 1) * ratio - v) : Math.min(mine, 100 - prev.v))
+      if (cut < s.t) out.push({ from: prev.t, to: cut, growth: unseen }, { from: cut, to: s.t, growth: v })
+      else out.push({ from: prev.t, to: s.t, growth: v + unseen })
+    }
+    prev = { t: s.t, v: prev && !isNew ? Math.max(v, prev.v) : v, week }
+  }
+  return out
+}
+
+// How fast a limit was being spent: the 5-hour one hour by hour, the weekly ones day by day, counted back from the
+// last reading. Each bar is the percent spent in that hour or day. change: how much faster it was than the one before.
+const PACE = { five_hour: { size: HOUR, count: 24 }, seven_day: { size: DAY, count: 14 }, seven_day_fable: { size: DAY, count: 14 } }
 const STALE = { five_hour: HOUR / 3, seven_day: 6 * HOUR, seven_day_fable: 6 * HOUR }
-export function speed(samples, w, from, now, used, usedAt) {
-  if (now - usedAt > STALE[w]) return null
-  const start = countedFrom(samples, w, from, usedAt), begin = Math.max(start, usedAt - SPAN[w])
-  if (usedAt - begin < HOUR / 6) return null // too early to tell
-  const points = [{ t: start, v: 0 }]
-  for (const s of samples) if (typeof s[w] === 'number' && s.t > start && s.t < usedAt && s[w] >= points.at(-1).v) points.push({ t: s.t, v: s[w] })
-  points.push({ t: usedAt, v: Math.max(used, points.at(-1).v) })
-  const i = points.findIndex(p => p.t >= begin), b = points[i], a = points[i - 1] ?? b
-  const before = b.t > a.t ? a.v + (b.v - a.v) * (begin - a.t) / (b.t - a.t) : b.v
-  return (points.at(-1).v - before) / ((usedAt - begin) / HOUR)
+export function pace({ list, samples, w, anchor, now }) {
+  const spent = sums(list ?? []), all = steps(samples, w, spent, anchor), { size, count } = PACE[w]
+  if (!all.length) return { size, bars: [], speed: null }
+  const end = all.at(-1).to, bars = []
+  for (let i = 0; i <= count && end - (i + 1) * size >= all[0].from; i++) bars.unshift({ from: end - (i + 1) * size, to: end - i * size, total: 0, unsure: 0 })
+  for (const s of all) {
+    if (s.to <= (bars[0]?.from ?? end)) continue
+    // Within a step this PC's part goes where its requests were, the rest is spread evenly.
+    const own = spent(s.from, s.to), part = own > s.growth ? s.growth / own : 1, rest = Math.max(0, s.growth - own)
+    for (const b of bars) {
+      const from = Math.max(b.from, s.from), to = Math.min(b.to, s.to)
+      if (to <= from) continue
+      const even = rest * (to - from) / (s.to - s.from)
+      b.total += spent(from, to) * part + even
+      if (s.to - s.from > size) b.unsure += even
+    }
+  }
+  const last = bars.at(-1), covered = end - all[0].from
+  const speed = now - end > STALE[w] ? null : last ? last.total / (size / HOUR) : covered >= size / 6 ? all.reduce((a, s) => a + s.growth, 0) / (covered / HOUR) : null
+  return {
+    size, speed,
+    bars: bars.map((b, i) => {
+      const local = list && Math.min(spent(b.from, b.to), b.total), others = b.total - local
+      return { from: b.from, to: b.to, local, others, change: i ? b.total - bars[i - 1].total : null, isRough: others >= 1 && b.unsure > others / 2 }
+    }).slice(-count),
+  }
 }
 
 // How a weekly limit was spent day by day: this PC and other devices, in percent of the limit.
@@ -159,7 +230,7 @@ export function weekHistory({ list, samples, from, to, now, used = null, usedAt 
     else return // rounding
     prev = { t, v }
   }
-  for (const s of samples) if (typeof s.seven_day === 'number' && s.t > from && s.t <= end) add(s.t, s.seven_day)
+  for (const s of samples) if (typeof s.seven_day === 'number' && s.t > prev.t && s.t <= end) add(s.t, s.seven_day)
   if (used !== null && end > prev.t) add(end, used)
   const lastAt = prev.t
   // After the last reading of a past week only local spending is known.

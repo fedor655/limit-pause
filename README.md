@@ -2,7 +2,7 @@
 
 Pauses your Claude Code chats before you run out of usage, and shows how much this PC spends compared to your other devices. For Windows.
 
-![The Limit Pause window: three limits with pause thresholds, spending by day, and the most expensive chats](docs/screenshot.png)
+![The Limit Pause window: three limits with pause thresholds, charts of speed and acceleration, spending by day, and the most expensive chats](docs/screenshot.png)
 
 *The numbers and chats in the screenshot are made up.*
 
@@ -10,9 +10,9 @@ Pauses your Claude Code chats before you run out of usage, and shows how much th
 
 - **Pauses at a threshold you choose.** Set a percentage for the 5-hour limit, the weekly limit and the weekly Fable limit. When usage gets there, every chat waits before its next request and resumes by itself after the reset. Subagents wait too. The Fable threshold only stops chats that use Fable.
 - **Tells you why a chat is silent.** A paused chat shows the reason, the time it will resume, and a button to continue anyway.
-- **Shows the current speed.** See how fast each limit is being spent and when it will reach your threshold.
+- **Shows speed and acceleration.** See how fast each limit is being spent, hour by hour for the 5-hour limit and day by day for the weekly ones, whether you are speeding up or slowing down, and when you will reach your threshold.
 - **Splits usage between this PC and your other devices.** Claude only shows the total for the account. Limit Pause estimates which part of it came from this PC.
-- **Keeps a history.** See how the weekly limit was spent, day by day and week by week. Click a bar to see messages, requests, tokens and the most expensive chats of that day.
+- **Keeps a history.** See how the weekly limit was spent, day by day and week by week. Click a bar in any chart to see the messages, requests, tokens and most expensive chats behind it.
 
 ## Install
 
@@ -38,7 +38,7 @@ There is no binary to download. The installer compiles the window on your PC wit
 
 Limit Pause has two parts:
 
-- **A Claude Code mod** runs inside every chat. After each reply it saves the limit percentages that came with it, and before the next request it waits if a threshold is reached. The Fable percentage does not come with replies, so the mod asks the Claude desktop app for its usage summary. No model is involved and no usage is spent.
+- **A Claude Code mod** runs inside every chat. After each reply it saves the limit percentages that came with it, and before the next request it waits if a threshold is reached. The Fable percentage does not come with replies, so the mod asks the Claude desktop app for its usage summary. It also does this every ten minutes while your chats are idle, so that the charts show what other devices spend. No model is involved and no usage is spent.
 - **A window** shows the data and saves your settings. The pause does not depend on it, so you can close it.
 
 Claude Code cannot load a mod into a chat that is already open. For such chats the installer adds a hook, the guard, which waits in the same way but relies on the percentages from chats that have the mod. It cannot show a message in the chat, so it opens the window when it starts a pause. Once those chats are closed, the window removes the hook. Before the change, your settings are copied to `~/.claude/limit-pause/settings.backup.json`.
@@ -50,6 +50,8 @@ If anything is missing or broken, chats keep running without a pause. They never
 The account percentages are the ones Claude itself reports.
 
 The split between devices is an estimate. The transcripts on this PC show what each request cost at API prices. Limit Pause compares that with how fast the account percentage grew, works out what 1% of the limit costs, and attributes the rest to other devices, including your phone and claude.ai. In simulations the result is usually within a quarter of the true value. For Fable it is rougher until enough readings have been collected.
+
+While no chat is open, there are no readings. What other devices spent in that time is spread evenly over it and drawn paler.
 
 ## Privacy
 
@@ -79,7 +81,7 @@ To check the band that a paused chat shows, copy `src/policy.mjs` to `src/mod/ho
 | `src/policy.mjs` | pause rules, shared by the mod, the guard and the window |
 | `src/guard.mjs`, `src/settings.mjs` | the hook for chats that were already open, and adding it to settings |
 | `src/usage.mjs` | counting requests and tokens from transcripts |
-| `src/share.mjs` | the split between this PC and other devices, speed, history of weeks |
+| `src/share.mjs` | the split between this PC and other devices, speed and acceleration, history of weeks |
 | `src/view.mjs` | everything the window shows, as JSON |
 | `src/Panel.cs`, `src/*.xaml` | the window |
 

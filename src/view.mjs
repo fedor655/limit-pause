@@ -5,7 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanConfig, cleanReading, LENGTH_MS, WINDOWS, windowState } from './policy.mjs'
 import { by, KEEP_DAYS, sum, update, writeAtomic } from './usage.mjs'
-import { epochs, localShare, percents, speed, weekHistory } from './share.mjs'
+import { epochs, localShare, pace, percents, weekHistory } from './share.mjs'
 
 const DAY = 86400e3, WEEK = LENGTH_MS.seven_day
 const WEEKS_SHOWN = 12
@@ -15,7 +15,10 @@ const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8').repla
 export function readSamples(data, appDirs) {
   const out = []
   for (const m of readJson(path.join(data, 'marks.json')) ?? []) {
-    if (Array.isArray(m)) out.push({ t: m[0], five_hour: m[1], seven_day: m[3], seven_day_fable: m[5] })
+    if (!Array.isArray(m)) continue
+    const s = { t: m[0], begins: {} }
+    WINDOWS.forEach((w, i) => { s[w] = m[1 + 2 * i]; if (typeof m[2 + 2 * i] === 'number') s.begins[w] = m[2 + 2 * i] - LENGTH_MS[w] })
+    out.push(s)
   }
   for (const r of readJson(path.join(data, 'recent.json')) ?? []) {
     if (Array.isArray(r)) out.push({ t: r[0], five_hour: r[1], seven_day: r[2], seven_day_fable: r[3] })
@@ -27,6 +30,29 @@ export function readSamples(data, appDirs) {
     for (const s of list) if (s.org === org) out.push({ t: s.t, five_hour: s.u?.fh, seven_day: s.u?.sd })
   }
   return out.filter(s => Number.isFinite(s.t)).sort((a, b) => a.t - b.t)
+}
+
+// Adds the latest reading and joins what was saved at the same moment. Only that reading and the marks know when
+// a window started, so the others learn it from them.
+export function complete(samples, reading) {
+  const latest = WINDOWS.filter(w => reading?.[w]).map(w => {
+    const { used, resetsAt, time } = reading[w]
+    return { t: time, [w]: used, begins: resetsAt ? { [w]: resetsAt - LENGTH_MS[w] } : {} }
+  })
+  const out = []
+  for (const s of [...samples, ...latest].sort((a, b) => a.t - b.t)) {
+    if (out.at(-1)?.t !== s.t) out.push({ t: s.t, begins: {} })
+    Object.assign(out.at(-1).begins, s.begins)
+    for (const w of WINDOWS) if (typeof s[w] === 'number') out.at(-1)[w] = s[w]
+  }
+  for (const w of WINDOWS) {
+    const begins = [...new Set(out.map(s => s.begins[w]).filter(Number.isFinite))].sort((a, b) => a - b)
+    for (const s of out) {
+      const begin = begins.findLast(b => b <= s.t)
+      if (begin !== undefined && s.t < begin + LENGTH_MS[w]) s.begins[w] ??= begin
+    }
+  }
+  return out
 }
 
 export function readWaiting(data, titles, now) {
@@ -64,7 +90,8 @@ function summary(events, titles, from, to = Infinity) {
   return { ...sum(part, from, to), chats: [...chats.values()].filter(c => c.requests).sort((a, b) => b.cost - a.cost).slice(0, 6) }
 }
 
-export function build({ data, config, reading, samples, events, titles, archive = {}, now }) {
+export function build({ data, config, reading, samples: saved, events, titles, archive = {}, now }) {
+  const samples = complete(saved, reading)
   const midnight = new Date(now); midnight.setHours(0, 0, 0, 0)
   const periods = { today: { from: +midnight }, month: { from: now - 30 * DAY } }
 
@@ -78,8 +105,10 @@ export function build({ data, config, reading, samples, events, titles, archive 
     const s = windowState(reading, w, now)
     const from = (s.resetsAt ?? now) - LENGTH_MS[w]
     if (w !== 'seven_day_fable') periods[w] = { from }
-    const list = parts && s.known && s.resetsAt ? percents(events, parts, w) : null
-    limits[w] = { known: s.known, used: s.used, resetsAt: s.resetsAt, time: s.time ?? null, local: list && Math.min(localShare(list, samples, w, from, s.time), s.used), speed: s.known && s.resetsAt ? speed(samples, w, from, now, s.used, s.time) : null }
+    const list = parts && percents(events, parts, w)
+    const local = list && s.known && s.resetsAt ? Math.min(localShare(list, samples, w, from, s.time), s.used) : null
+    limits[w] = { known: s.known, used: s.used, resetsAt: s.resetsAt, time: s.time ?? null, local, ...pace({ list, samples, w, anchor, now }) }
+    for (const b of limits[w].bars) b.stats = summary(events, titles, b.from, b.to)
   }
   // The app was asked and did not mention Fable: this plan has no separate Fable limit.
   limits.seven_day_fable.isAbsent = !reading?.seven_day_fable && (reading?.asked ?? 0) > 0

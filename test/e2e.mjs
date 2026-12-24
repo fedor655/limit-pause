@@ -195,6 +195,14 @@ const scenarios = {
     s.set({ ...ON, seven_day_fable: { on: false, limit: 60 } }); await s.reply()
     return text
   }],
+  idle: ['a chat nobody writes to keeps collecting readings', () => ({ api: API, config: ON, hasApp: true, limits: { time: Date.now(), asked: Date.now() - 560e3 } }), async s => {
+    await sleep(12000)
+    ok(!s.asked.length, 'the app was asked too early')
+    await s.until(() => s.asked.length, 65000, 'the app to be asked') // ten minutes after the last time
+    const recent = await s.until(() => s.json('recent.json'), 5000, 'the reading')
+    ok(recent.length === 1 && recent[0].slice(1).join() === '43,61,10', 'wrong reading: ' + JSON.stringify(recent))
+    ok(!s.requests().length, 'a request was sent')
+  }],
   opus: ['Fable is used up, an Opus chat keeps working', { api: { ...API, fable: 99 }, config: ON, hasApp: true, limits: { time: now, seven_day_fable: { used: 99, resetsAt: now + 4 * 86400e3 } } }, async s => { s.say('hello'); await s.reply() }],
   early: ['the limit is reset early while a chat is paused', () => ({ api: { ...API, five: 1, seven: 0, fable: 0 }, config: ON, hasApp: true, limits: { time: Date.now(), asked: Date.now() - 105e3, seven_day: { used: 99, resetsAt: API.sevenReset * 1000 } } }), async s => {
     const t = s.say('hello'); await s.paused(); await s.reply(1, 50000)

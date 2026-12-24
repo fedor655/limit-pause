@@ -1,6 +1,6 @@
 {
   "name": "limit-pause",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Pauses Claude Code chats when the 5-hour, weekly or Fable usage limit reaches the threshold you set, and resumes them after the reset",
   "author": { "name": "fedor655", "url": "https://github.com/fedor655" },
   "homepage": "https://github.com/fedor655/limit-pause",

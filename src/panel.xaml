@@ -29,8 +29,9 @@
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
       <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+      <Setter Property="Padding" Value="12,5"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Border x:Name="Box" CornerRadius="6" Padding="12,5" Background="Transparent">
+        <Border x:Name="Box" CornerRadius="6" Padding="{TemplateBinding Padding}" Background="Transparent">
           <ContentPresenter TextElement.Foreground="{TemplateBinding Foreground}"/>
         </Border>
         <ControlTemplate.Triggers>
@@ -71,7 +72,7 @@
       <Setter Property="Margin" Value="0,0,0,14"/>
     </Style>
     <Style x:Key="Big" TargetType="TextBlock">
-      <Setter Property="FontSize" Value="26"/>
+      <Setter Property="FontSize" Value="22"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
     <Style x:Key="Small" TargetType="TextBlock">
@@ -97,66 +98,64 @@
 
       <Grid>
         <Grid.ColumnDefinitions><ColumnDefinition Width="1.12*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-        <StackPanel Grid.Column="0">
-          <Border Style="{StaticResource Card}">
-            <StackPanel>
-              <DockPanel Margin="0,0,0,16">
-                <TextBlock x:Name="Legend" DockPanel.Dock="Right" Style="{StaticResource Small}" VerticalAlignment="Center"/>
-                <TextBlock Text="{DynamicResource S_Limits}" FontSize="16" FontWeight="SemiBold"/>
-              </DockPanel>
-              <StackPanel x:Name="Limits"/>
-            </StackPanel>
-          </Border>
-          <Border Style="{StaticResource Card}">
-            <StackPanel>
-              <DockPanel Margin="0,0,0,8">
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                  <RadioButton x:Name="TabDays" GroupName="History" Style="{StaticResource Tab}" Content="{DynamicResource S_ByDay}" IsChecked="True"/>
-                  <RadioButton x:Name="TabWeeks" GroupName="History" Style="{StaticResource Tab}" Content="{DynamicResource S_ByWeek}"/>
-                </StackPanel>
-                <TextBlock Text="{DynamicResource S_History}" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
-              </DockPanel>
-              <DockPanel x:Name="WeekBar" Margin="-10,0,0,10" MinHeight="28">
-                <Button x:Name="Earlier" Style="{StaticResource Arrow}" Content="‹" AutomationProperties.Name="{DynamicResource S_Earlier}"/>
-                <TextBlock x:Name="WeekName" MinWidth="150" TextAlignment="Center" VerticalAlignment="Center"/>
-                <Button x:Name="Later" Style="{StaticResource Arrow}" Content="›" AutomationProperties.Name="{DynamicResource S_Later}"/>
-                <TextBlock x:Name="WeekSplit" Style="{StaticResource Small}" TextAlignment="Right" VerticalAlignment="Center"/>
-              </DockPanel>
-              <Grid x:Name="Bars"/>
-              <TextBlock x:Name="HistoryNote" Style="{StaticResource Small}" Margin="0,10,0,0" MinHeight="53"/>
-            </StackPanel>
-          </Border>
-        </StackPanel>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
-        <Grid Grid.Column="2">
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <Border Style="{StaticResource Card}">
           <StackPanel>
-            <TextBlock Text="{DynamicResource S_Speed}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,8"/>
-            <Grid x:Name="Speed"/>
+            <DockPanel Margin="0,0,0,16">
+              <TextBlock x:Name="Legend" DockPanel.Dock="Right" Style="{StaticResource Small}" VerticalAlignment="Center"/>
+              <TextBlock Text="{DynamicResource S_Limits}" FontSize="16" FontWeight="SemiBold"/>
+            </DockPanel>
+            <StackPanel x:Name="Limits"/>
           </StackPanel>
         </Border>
+
+        <Border Grid.Column="2" Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock Text="{DynamicResource S_Speed}" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6"/>
+            <StackPanel x:Name="Speeds" Margin="-12,0,-12,12"/>
+            <Canvas x:Name="Pace" Height="214" KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Contained"/>
+          </StackPanel>
+        </Border>
+
         <Border Grid.Row="1" Style="{StaticResource Card}">
           <StackPanel>
-            <TextBlock x:Name="LocalTitle" FontSize="16" FontWeight="SemiBold" Margin="0,4,0,10"/>
-            <StackPanel Orientation="Horizontal" Margin="-12,0,0,14">
+            <DockPanel Margin="0,0,0,8">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <RadioButton x:Name="TabDays" GroupName="History" Style="{StaticResource Tab}" Content="{DynamicResource S_ByDay}" IsChecked="True"/>
+                <RadioButton x:Name="TabWeeks" GroupName="History" Style="{StaticResource Tab}" Content="{DynamicResource S_ByWeek}"/>
+              </StackPanel>
+              <TextBlock Text="{DynamicResource S_History}" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </DockPanel>
+            <DockPanel x:Name="WeekBar" Margin="-10,0,0,10" MinHeight="28">
+              <Button x:Name="Earlier" Style="{StaticResource Arrow}" Content="‹" AutomationProperties.Name="{DynamicResource S_Earlier}"/>
+              <TextBlock x:Name="WeekName" MinWidth="150" TextAlignment="Center" VerticalAlignment="Center"/>
+              <Button x:Name="Later" Style="{StaticResource Arrow}" Content="›" AutomationProperties.Name="{DynamicResource S_Later}"/>
+              <TextBlock x:Name="WeekSplit" Style="{StaticResource Small}" TextAlignment="Right" VerticalAlignment="Center"/>
+            </DockPanel>
+            <Grid x:Name="Bars"/>
+            <TextBlock x:Name="HistoryNote" Style="{StaticResource Small}" Margin="0,10,0,0" MinHeight="53"/>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock x:Name="LocalTitle" FontSize="16" FontWeight="SemiBold" Margin="0,3,0,9" TextTrimming="CharacterEllipsis"/>
+            <StackPanel Orientation="Horizontal" Margin="-12,0,0,12">
               <RadioButton x:Name="TabFive" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Five}" IsChecked="True"/>
               <RadioButton x:Name="TabToday" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Today}"/>
               <RadioButton x:Name="TabWeek" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Week}"/>
               <RadioButton x:Name="TabMonth" GroupName="Period" Style="{StaticResource Tab}" Content="{DynamicResource S_Month}"/>
             </StackPanel>
-            <Grid>
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Grid.RowDefinitions><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
-              <StackPanel><TextBlock x:Name="Messages" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Messages}"/></StackPanel>
-              <StackPanel Grid.Column="1"><TextBlock x:Name="Requests" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Requests}"/></StackPanel>
-              <StackPanel Grid.Row="1" Margin="0,10,0,0"><TextBlock x:Name="Tokens" Style="{StaticResource Big}" Text="…"/><TextBlock x:Name="TokensNote" Style="{StaticResource Small}" Text="{DynamicResource S_Tokens}"/></StackPanel>
-              <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,10,0,0"><TextBlock x:Name="Cost" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Prices}"/></StackPanel>
-            </Grid>
-            <StackPanel x:Name="Chats" Margin="0,16,0,0"/>
+            <UniformGrid Rows="1">
+              <StackPanel Background="Transparent" ToolTip="{DynamicResource S_MessagesNote}"><TextBlock x:Name="Messages" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Messages}"/></StackPanel>
+              <StackPanel Background="Transparent" ToolTip="{DynamicResource S_RequestsNote}"><TextBlock x:Name="Requests" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Requests}"/></StackPanel>
+              <StackPanel x:Name="TokensBox" Background="Transparent"><TextBlock x:Name="Tokens" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Tokens}"/></StackPanel>
+              <StackPanel Background="Transparent" ToolTip="{DynamicResource S_PricesNote}"><TextBlock x:Name="Cost" Style="{StaticResource Big}" Text="…"/><TextBlock Style="{StaticResource Small}" Text="{DynamicResource S_Prices}"/></StackPanel>
+            </UniformGrid>
+            <StackPanel x:Name="Chats" Margin="0,12,0,0"/>
           </StackPanel>
         </Border>
-        </Grid>
       </Grid>
 
       <TextBlock x:Name="Foot" Style="{StaticResource Small}" Margin="4,0,4,4"/>

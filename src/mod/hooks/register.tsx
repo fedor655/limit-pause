@@ -2,7 +2,7 @@
 //  1) after a reply from the model it saves the limit percentages to a shared file;
 //  2) now and then it asks the Claude app for its summary, the only place that reports the weekly Fable limit;
 //  3) before the next request to the model it waits if usage has reached the chosen threshold;
-//  4) every minute it reports that this chat is covered, and fetches percentages if anyone needs them.
+//  4) every minute it reports that this chat is covered, and sees to it that the percentages do not get old.
 // Chats that were open before the installation do not have the mod, guard.mjs covers them.
 // The rules are in policy.mjs, settings and readings are in ~/.claude/limit-pause.
 import { atom, read, update } from 'claude-code'
@@ -29,7 +29,8 @@ const ASK_ON_PAUSE = 120_000 // no replies arrive during a pause, but the limit 
 const ASK_USUALLY = 600_000
 const BEAT = 60_000
 const WANTED_FOR = 180_000 // the guard and the window touch the file "wanted" while they need fresh percentages
-const RECENT_FOR = 6 * 3600_000 // readings kept to work out the speed
+const RECENT_FOR = 26 * 3600_000 // readings kept for the charts of speed
+const RECENT_STEP = 300_000
 
 let skipUntil = 0 // "Continue this chat": the chat does not wait until this time
 let waiting = 0 // how many requests of this chat are waiting now, the main one and subagents
@@ -98,10 +99,10 @@ async function newest($: EngineInterface): Promise<Reading | null> {
 async function save($: EngineInterface, reading: Reading): Promise<void> {
   await writeJson($, 'limits.json', mergeReading(cleanReading(await readJson($, 'limits.json')), reading))
 
-  // Readings of the last hours, one a minute: the window works out the speed from them.
+  // Readings of the last day, one in five minutes: the window works out the speed from them.
   const recent = await readJson($, 'recent.json')
   const readings: number[][] = Array.isArray(recent) ? recent : []
-  if (reading.time - (readings.at(-1)?.[0] ?? 0) >= BEAT) {
+  if (reading.time - (readings.at(-1)?.[0] ?? 0) >= RECENT_STEP) {
     const fresh = [reading.time, ...WINDOWS.map(w => reading[w]?.used ?? null)] as number[]
     await writeJson($, 'recent.json', [...readings.filter(r => Number(r[0]) > reading.time - RECENT_FOR), fresh])
   }
@@ -210,19 +211,25 @@ async function waitForLimits($: EngineInterface, model: string, signal: AbortSig
   }
 }
 
-async function beat($: EngineInterface): Promise<void> {
+async function report($: EngineInterface): Promise<number> {
   const now = await $.clock.now()
   await writeJson($, `chats/${await $.session.id()}.json`, { time: now })
+  return now
+}
+
+// Even if nobody waits for percentages, the charts need a few readings an hour: other devices may be working.
+async function beat($: EngineInterface): Promise<void> {
+  const now = await report($)
   const wantedAt = await $.fs.stat(`${folder($)}/wanted`).then(s => s.mtimeMs, () => 0)
-  if (now - wantedAt < WANTED_FOR) await askApp($, ASK_ON_PAUSE)
+  await askApp($, now - wantedAt < WANTED_FOR ? ASK_ON_PAUSE : ASK_USUALLY)
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await update($, hold, () => null)
-    await beat($)
+    await report($)
     $.clock.every(BEAT, () => beat($))
-    $.clock.after(5000, () => askApp($, ASK_USUALLY))
+    $.clock.after(5000, () => beat($)) // the app's server needs a moment to connect
     return next(e)
   })
 

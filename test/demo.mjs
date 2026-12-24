@@ -40,7 +40,7 @@ for (let t = resets.seven; t < now; t += STEP) {
     }
     if (random() < 0.5) events.push({ ...events.at(-1), kind: 'm', id: 'm' + ++id, model: '' })
   }
-  samples.push({ t, five_hour: Math.min(100, used.five), seven_day: Math.min(100, used.seven), seven_day_fable: Math.min(100, used.fable) })
+  samples.push({ t, five_hour: Math.min(100, used.five), seven_day: Math.min(100, used.seven), seven_day_fable: Math.min(100, used.fable), begins: { five_hour: resets.five, seven_day: resets.seven, seven_day_fable: resets.seven } })
 }
 const at = { time: now }
 const reading = {
